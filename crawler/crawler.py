@@ -75,6 +75,9 @@ class ReviewsCrawler:
         pages = 0
         total_reviews = 0
 
+        # pass app_id to write into .log of the same name
+        self._log.setup_app_file(app_id)
+
         self._log.crawl_started(
             app_id,
             parameters.get("filter"),
@@ -218,6 +221,7 @@ class ReviewsCrawler:
                 else:
                     wait = base_delay
 
+                # even if retry-after time is lower than 5, we pick 5 just in case
                 return min(max(wait, 5), max_delay) + random.uniform(0, 0.2)
 
             if 500 <= result.status < 600:

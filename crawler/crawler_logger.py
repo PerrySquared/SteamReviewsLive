@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 
 class CrawlerLogger:
@@ -10,6 +12,39 @@ class CrawlerLogger:
 
     def __init__(self, name: str = "SRDB") -> None:
         self._log = logging.getLogger(name)
+        self._file_handler: logging.Handler | None = None
+
+    def setup_app_file(self, app_id: str, level: int = logging.DEBUG) -> Path:
+        """Write logger's output to logs/<app_id>.log"""
+        logs_dir = Path(__file__).resolve().parent / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"{app_id}.log"
+
+        # Replace previous app file handler if any (multi-app runs)
+        if self._file_handler is not None:
+            self._log.removeHandler(self._file_handler)
+            self._file_handler.close()
+            self._file_handler = None
+
+        handler = RotatingFileHandler(
+            log_path,
+            maxBytes=100_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+
+        handler.setLevel(level)
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(name)s] %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+
+        self._log.addHandler(handler)
+        self._log.setLevel(logging.DEBUG)  # logger allows DEBUG; handlers filter
+        self._file_handler = handler
+        return log_path
 
     # ----- lifecycle / progress -----
 
