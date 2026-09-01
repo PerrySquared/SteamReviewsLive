@@ -8,7 +8,7 @@ import logging
 class CrawlerLogger:
     """Thin wrapper so call sites stay short and consistent."""
 
-    def __init__(self, name: str = "reviews_crawler") -> None:
+    def __init__(self, name: str = "SRDB") -> None:
         self._log = logging.getLogger(name)
 
     # ----- lifecycle / progress -----
@@ -41,15 +41,22 @@ class CrawlerLogger:
         total: int,
         cursor: object,
         new_cursor: object,
+        fetch_lasted: float,
+        db_write_lasted: float,
+        next_delay: float,
     ) -> None:
         self._log.info(
-            "page saved app_id=%s page=%d count=%d total=%d cursor=%s -> %s",
+            "page saved app_id=%s page=%d count=%d total=%d \n"
+            "cursor=%s -> %s fetch=%.2fs write=%.2fs delay=%.2fs \n",
             app_id,
             page,
             count,
             total,
             cursor,
             new_cursor,
+            fetch_lasted,
+            db_write_lasted,
+            next_delay,
         )
 
     def crawl_finished(self, app_id: str, reason: str, pages: int, total: int) -> None:
@@ -120,6 +127,14 @@ class CrawlerLogger:
             app_id,
             cursor,
             attempt,
+        )
+
+    def page_giving_up(self, app_id: str, cursor: object, attempts: int) -> None:
+        self._log.error(
+            "page giving up app_id=%s cursor=%s attempts=%d",
+            app_id,
+            cursor,
+            attempts,
         )
 
     def same_wait_abort(

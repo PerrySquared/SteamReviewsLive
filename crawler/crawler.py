@@ -5,21 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections import deque
 from typing import ClassVar, Self
 
 import aiohttp
-from crawler_logger import CrawlerLogger
+
+from crawler.crawler_logger import CrawlerLogger
 
 REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
 
 # Give up after this many failed attempts on a single page.
-MAX_ATTEMPTS = 15
 
 
 class ReviewsCrawler:
     """Fetch Steam reviews using a shared aiohttp session."""
 
+    MAX_ATTEMPTS: ClassVar[int] = 15
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
@@ -84,25 +86,18 @@ class ReviewsCrawler:
             cursor = parameters["cursor"]
             self._log.page_fetch(app_id, cursor)
 
+            fetch_started = time.monotonic()
             reviews_page, new_cursor = await self._fetch_single_page(
                 app_id=app_id,
                 full_endpoint=full_endpoint,
                 parameters=parameters,
             )
+            fetch_lasted = time.monotonic() - fetch_started
 
-            # official end signal
+            # terminal conditions: never persist a page we can't continue from
             if not reviews_page:
                 self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
                 break
-
-            await self._write_to_db(app_id, reviews_page)
-
-            pages += 1
-            total_reviews += len(reviews_page)
-            self._log.page_saved(
-                app_id, pages, len(reviews_page), total_reviews, cursor, new_cursor
-            )
-
             if not new_cursor:
                 self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
                 break
@@ -113,10 +108,31 @@ class ReviewsCrawler:
                 self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
                 break
 
+            db_write_started = time.monotonic()
+            await self._write_to_db(app_id, reviews_page)
+            db_write_lasted = time.monotonic() - db_write_started
+
+            pages += 1
+            total_reviews += len(reviews_page)
+
             parameters["cursor"] = new_cursor
             seen_cursors.append(new_cursor)
 
-            await asyncio.sleep(delay_between_pages + random.uniform(0, 0.2))
+            # pre-compute the next inter-page delay so the same value is both logged and slept on
+            next_delay = delay_between_pages + random.uniform(0, 0.2)
+            self._log.page_saved(
+                app_id,
+                pages,
+                len(reviews_page),
+                total_reviews,
+                cursor,
+                new_cursor,
+                fetch_lasted,
+                db_write_lasted,
+                next_delay,
+            )
+
+            await asyncio.sleep(next_delay)
 
     async def _write_to_db(self, app_id: str, reviews_page: list[dict]) -> None:
         # TODO: DB write
@@ -134,7 +150,6 @@ class ReviewsCrawler:
         attempt = 0
         base_delay = 1.0
         max_delay = 300
-        delay_mult = 1.6
         cursor = parameters.get("cursor")
 
         while True:
@@ -168,18 +183,17 @@ class ReviewsCrawler:
                 wait_time = self._get_wait_time(exc, attempt, base_delay, max_delay)
                 self._log.request_error(app_id, cursor, attempt, exc, wait_time)
 
-            if attempt >= MAX_ATTEMPTS:
-                self._log.crawl_aborted(app_id, f"max_attempts_{MAX_ATTEMPTS}", 0, 0)
+            if attempt >= self.MAX_ATTEMPTS:
+                self._log.page_giving_up(app_id, cursor, self.MAX_ATTEMPTS)
                 raise RuntimeError(
-                    f"gave up after {MAX_ATTEMPTS} attempts "
+                    f"gave up after {self.MAX_ATTEMPTS} attempts "
                     f"(app_id={app_id}, cursor={cursor})"
                 )
 
             await asyncio.sleep(wait_time)
-            base_delay = min(base_delay * delay_mult, max_delay)
 
-    @staticmethod
     def _get_wait_time(
+        self,
         result: aiohttp.ClientResponse | Exception,
         attempt: int,
         base_delay: float,
@@ -208,7 +222,8 @@ class ReviewsCrawler:
 
             if 500 <= result.status < 600:
                 return min(
-                    base_delay * (delay_mult ** min(attempt, MAX_ATTEMPTS)), max_delay
+                    base_delay * (delay_mult ** min(attempt, self.MAX_ATTEMPTS)),
+                    max_delay,
                 ) + random.uniform(0, 2)
 
             return base_delay
@@ -217,7 +232,7 @@ class ReviewsCrawler:
             result, (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientError)
         ):
             return min(
-                base_delay * (delay_mult ** min(attempt, MAX_ATTEMPTS)), max_delay
+                base_delay * (delay_mult ** min(attempt, self.MAX_ATTEMPTS)), max_delay
             ) + random.uniform(0, 2)
 
         return base_delay
@@ -230,7 +245,7 @@ async def _main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     async with ReviewsCrawler() as crawler:
-        await crawler.fetch_all_app_reviews("261030")
+        await crawler.fetch_all_app_reviews("1395520")
 
 
 if __name__ == "__main__":
