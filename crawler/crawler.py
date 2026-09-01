@@ -1,30 +1,24 @@
-"""Async crawler for Steam app reviews.
-
-Wraps an :class:`aiohttp.ClientSession` that is created when the
-:class:`ReviewsCrawler` instance is constructed and reused across all
-its requests.
-"""
+"""Async crawler for Steam app reviews."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 from collections import deque
 from typing import ClassVar, Self
 
 import aiohttp
+from crawler_logger import CrawlerLogger
 
 REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
 
+# Give up after this many failed attempts on a single page.
+MAX_ATTEMPTS = 15
+
 
 class ReviewsCrawler:
-    """Fetch Steam reviews for one or more app IDs using a shared session.
-
-    The underlying :class:`aiohttp.ClientSession` is created in
-    ``__init__`` and reused for every request made by the instance's
-    methods. Call :meth:`close` when done, or use the crawler as an
-    async context manager.
-    """
+    """Fetch Steam reviews using a shared aiohttp session."""
 
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
@@ -45,52 +39,78 @@ class ReviewsCrawler:
         *,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        logger: CrawlerLogger | None = None,
     ) -> None:
         self._merged_headers = {"User-Agent": self.USER_AGENT, **(headers or {})}
         self._timeout = timeout or self.TIMEOUT
-
-    # ----- lifecycle ----------------------------------------------------
+        self._log = logger or CrawlerLogger()
+        self.session: aiohttp.ClientSession | None = None
 
     async def close(self) -> None:
-        """Close the underlying aiohttp session."""
-        await self.session.close()
+        if self.session is not None and not self.session.closed:
+            await self.session.close()
+            self._log.session_closed()
 
     async def __aenter__(self) -> Self:
-        self.session: aiohttp.ClientSession = aiohttp.ClientSession(
+        self.session = aiohttp.ClientSession(
             headers=self._merged_headers,
             timeout=self._timeout,
         )
+        self._log.session_opened(self.USER_AGENT)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
-    # ----- public API ---------------------------------------------------
-
     async def fetch_all_app_reviews(self, app_id: str) -> None:
-        """Fetch every review page for ``app_id`` and persist them."""
+        if self.session is None or self.session.closed:
+            raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
+
         full_endpoint = f"{REVIEWS_API_ENDPOINT}/{app_id}"
         parameters = {**self.QUERY_PARAMETERS_BASE}
         delay_between_pages = 0.7
-        # keep last 50 cursors in memory to guard against loops
         seen_cursors: deque[str] = deque(maxlen=50)
+        pages = 0
+        total_reviews = 0
+
+        self._log.crawl_started(
+            app_id,
+            parameters.get("filter"),
+            parameters.get("language"),
+            parameters.get("purchase_type"),
+        )
 
         while True:
+            cursor = parameters["cursor"]
+            self._log.page_fetch(app_id, cursor)
+
             reviews_page, new_cursor = await self._fetch_single_page(
-                full_endpoint=full_endpoint, parameters=parameters
+                app_id=app_id,
+                full_endpoint=full_endpoint,
+                parameters=parameters,
             )
+
             # official end signal
             if not reviews_page:
+                self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
                 break
 
-            await self._write_to_db(reviews_page)
+            await self._write_to_db(app_id, reviews_page)
 
-            # additional safety check
-            if (
-                not new_cursor
-                or new_cursor == parameters["cursor"]
-                or new_cursor in seen_cursors
-            ):
+            pages += 1
+            total_reviews += len(reviews_page)
+            self._log.page_saved(
+                app_id, pages, len(reviews_page), total_reviews, cursor, new_cursor
+            )
+
+            if not new_cursor:
+                self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
+                break
+            if new_cursor == parameters["cursor"]:
+                self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
+                break
+            if new_cursor in seen_cursors:
+                self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
                 break
 
             parameters["cursor"] = new_cursor
@@ -98,43 +118,65 @@ class ReviewsCrawler:
 
             await asyncio.sleep(delay_between_pages + random.uniform(0, 0.2))
 
-    # ----- internals ----------------------------------------------------
-
-    async def _write_to_db(self, reviews_page: list[dict]) -> None:
-        # TODO: wire up persistence once the reviews schema is in place.
-        return None
+    async def _write_to_db(self, app_id: str, reviews_page: list[dict]) -> None:
+        # TODO: DB write
+        self._log.persist(app_id, len(reviews_page))
 
     async def _fetch_single_page(
-        self, full_endpoint: str, parameters: dict
+        self,
+        *,
+        app_id: str,
+        full_endpoint: str,
+        parameters: dict,
     ) -> tuple[list[dict], str | None]:
+        assert self.session is not None
+
         attempt = 0
         base_delay = 1.0
         max_delay = 300
+        delay_mult = 1.6
+        cursor = parameters.get("cursor")
 
         while True:
             attempt += 1
-            wait_time: float | None = None
 
             try:
                 async with self.session.get(full_endpoint, params=parameters) as response:
                     wait_time = self._get_wait_time(
                         response, attempt, base_delay, max_delay
                     )
-                    if wait_time is None:
+                    if wait_time == 0:
                         data = await response.json()
                         if data.get("success") == 1:
+                            if attempt > 1:
+                                self._log.recovered(app_id, cursor, attempt)
                             return data.get("reviews", []) or [], data.get("cursor")
+
+                        # retry delay for malformed successful responses
                         wait_time = base_delay
+                        self._log.api_logical_failure(
+                            app_id, cursor, attempt, data.get("success"), wait_time
+                        )
+                    else:
+                        self._log.http_retry(
+                            app_id, cursor, attempt, response.status, wait_time
+                        )
 
                     await response.release()
 
             except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
                 wait_time = self._get_wait_time(exc, attempt, base_delay, max_delay)
+                self._log.request_error(app_id, cursor, attempt, exc, wait_time)
 
-            if wait_time is not None:
-                await asyncio.sleep(wait_time)
+            if attempt >= MAX_ATTEMPTS:
+                self._log.crawl_aborted(app_id, f"max_attempts_{MAX_ATTEMPTS}", 0, 0)
+                raise RuntimeError(
+                    f"gave up after {MAX_ATTEMPTS} attempts "
+                    f"(app_id={app_id}, cursor={cursor})"
+                )
 
-            base_delay = min(base_delay * 1.3, max_delay)
+            await asyncio.sleep(wait_time)
+            base_delay = min(base_delay * delay_mult, max_delay)
 
     @staticmethod
     def _get_wait_time(
@@ -142,51 +184,51 @@ class ReviewsCrawler:
         attempt: int,
         base_delay: float,
         max_delay: float,
-    ) -> float | None:
+    ) -> float:
         """Decide whether to retry or how long to wait.
 
         Returns:
-            None  - do not retry
+            0 - do not retry
             float - time to sleep before retrying
         """
-        # ----- successful response -----
+        delay_mult = 1.6
+
         if isinstance(result, aiohttp.ClientResponse):
             if result.status == 200:
-                return None  # success
+                return 0  # success
 
             if result.status == 429:
                 retry_after = result.headers.get("Retry-After")
-                if retry_after and retry_after.isdigit():
+                if retry_after and str(retry_after).isdigit():
                     wait = int(retry_after)
                 else:
                     wait = base_delay
-                wait = min(max(wait, 5), max_delay)
-                return wait
+
+                return min(max(wait, 5), max_delay) + random.uniform(0, 0.2)
 
             if 500 <= result.status < 600:
-                wait = min(base_delay * (1.6 ** min(attempt, 8)), max_delay)
-                wait += random.uniform(0, 2)
-                return wait
+                return min(
+                    base_delay * (delay_mult ** min(attempt, MAX_ATTEMPTS)), max_delay
+                ) + random.uniform(0, 2)
 
-            # other 4xx – still retry (change to `return None` to abort)
             return base_delay
 
-        # ----- exceptions -----
-        if isinstance(result, TimeoutError):
-            wait = min(base_delay * (1.6 ** min(attempt, 8)), max_delay)
-            wait += random.uniform(0, 2)
-            return wait
+        if isinstance(
+            result, (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientError)
+        ):
+            return min(
+                base_delay * (delay_mult ** min(attempt, MAX_ATTEMPTS)), max_delay
+            ) + random.uniform(0, 2)
 
-        if isinstance(result, (aiohttp.ClientConnectionError, aiohttp.ClientError)):
-            wait = min(base_delay * (1.6 ** min(attempt, 8)), max_delay)
-            wait += random.uniform(0, 2)
-            return wait
-
-        # unknown case – treat as retryable
         return base_delay
 
 
 async def _main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     async with ReviewsCrawler() as crawler:
         await crawler.fetch_all_app_reviews("261030")
 
