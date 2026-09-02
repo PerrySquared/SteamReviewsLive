@@ -17,7 +17,7 @@ from pathlib import Path
 from steam.client import SteamClient
 from steam.enums import EResult
 
-from .db import (
+from .info_db import (
     count_apps,
     get_meta,
     get_session_factory,
@@ -33,7 +33,7 @@ KEEP_TYPES = {"game", "dlc"}
 BATCH = 5000
 BATCH_PAUSE = 0.5
 CHECKPOINT = 100_000
-_DEFAULT_DB = Path(__file__).resolve().parent / "steam_apps.db"
+_DEFAULT_DB = Path(__file__).resolve().parent / "steam_apps_info.db"
 
 
 def _log(msg: str) -> None:
@@ -220,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         type=Path,
         default=None,
-        help="SQLite database path (default: steam_apps.db)",
+        help="SQLite database path (default: steam_apps_info.db)",
     )
     parser.add_argument(
         "--scan-to",
