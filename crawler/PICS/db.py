@@ -6,8 +6,25 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import DateTime, Integer, MetaData, String, create_engine, select, text
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    MetaData,
+    String,
+    create_engine,
+    select,
+    text,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    relationship,
+    sessionmaker,
+)
 
 
 class Model(DeclarativeBase):
@@ -34,6 +51,18 @@ class App(Model):
         default=lambda: datetime.now(UTC),
     )
     priority: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+    recent_entries: Mapped[list[RecentEntry]] = relationship(back_populates="app")
+
+
+class RecentEntry(Model):
+    __tablename__ = "recententrys"
+
+    appid: Mapped[int] = mapped_column(ForeignKey("apps.appid"), primary_key=True)
+    recommendationid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    steamid: Mapped[str] = mapped_column(String(17))
+    timestamp_created: Mapped[int] = mapped_column(BigInteger)
+    timestamp_updated: Mapped[int] = mapped_column(BigInteger)
+    app: Mapped[App] = relationship(back_populates="recent_entries")
 
 
 class Meta(Model):

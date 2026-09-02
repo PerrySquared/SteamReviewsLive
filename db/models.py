@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -41,7 +43,7 @@ class Author(Model):
     num_games_owned: Mapped[int | None] = mapped_column(Integer, nullable=True)
     num_reviews: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    reviews: Mapped[list["Review"]] = relationship(
+    reviews: Mapped[list[Review]] = relationship(
         back_populates="author",
     )
 
@@ -51,7 +53,7 @@ class Game(Model):
 
     appid: Mapped[int] = mapped_column(Integer, primary_key=True)
 
-    reviews: Mapped[list["Review"]] = relationship(
+    reviews: Mapped[list[Review]] = relationship(
         back_populates="game",
     )
 
@@ -71,10 +73,10 @@ class Review(Model):
         index=True,
     )
 
-    author: Mapped["Author"] = relationship(
+    author: Mapped[Author] = relationship(
         back_populates="reviews",
     )
-    game: Mapped["Game"] = relationship(
+    game: Mapped[Game] = relationship(
         back_populates="reviews",
     )
 
@@ -110,13 +112,13 @@ class Review(Model):
 
     app_release_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
-    hardware: Mapped["Hardware | None"] = relationship(
+    hardware: Mapped[Hardware | None] = relationship(
         back_populates="review",
         uselist=False,
         cascade="all, delete-orphan",
     )
 
-    reactions: Mapped[list["Reaction"]] = relationship(
+    reactions: Mapped[list[Reaction]] = relationship(
         back_populates="review",
         cascade="all, delete-orphan",
     )
@@ -131,7 +133,7 @@ class Hardware(Model):
         primary_key=True,
     )
 
-    review: Mapped["Review"] = relationship(
+    review: Mapped[Review] = relationship(
         back_populates="hardware",
     )
 
@@ -167,7 +169,7 @@ class Reaction(Model):
     reaction_type: Mapped[int] = mapped_column(Integer)
     count: Mapped[int] = mapped_column(Integer)
 
-    review: Mapped["Review"] = relationship(
+    review: Mapped[Review] = relationship(
         back_populates="reactions",
     )
 
