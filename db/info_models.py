@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -45,12 +47,33 @@ class App(Model):
     appid: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
     type: Mapped[str] = mapped_column(String, nullable=False, index=True)
+
+    # Parsed public Steam Store release date.
+    #
+    # Examples:
+    #   "6 Apr, 2027" -> 2027-04-06
+    #   "Apr 2027"    -> 2027-04-01
+    #   "Q2 2027"     -> 2027-04-01
+    #   "2027"        -> 2027-01-01
+    release_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+
+    # day / month / quarter / year / unknown
+    release_date_precision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+    # Exact string returned by the Steam Store API.
+    release_date_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Steam Store release_date.coming_soon flag.
+    release_coming_soon: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+    priority: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
-    priority: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+
     recent_entries: Mapped[list[RecentEntry]] = relationship(back_populates="app")
 
 
@@ -71,7 +94,7 @@ class Meta(Model):
     __tablename__ = "meta"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    changenumber: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    changenumber: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     scanned_to: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
@@ -84,7 +107,7 @@ def make_engine(db_path: str | Path):
     return engine
 
 
-def get_session_factory(engine):
+def get_session(engine):
     return sessionmaker(bind=engine, expire_on_commit=False)
 
 
@@ -94,7 +117,6 @@ def get_meta(session: Session) -> Meta:
         row = Meta(id=1, changenumber=0, scanned_to=0)
         session.add(row)
         session.commit()
-
     return row
 
 
@@ -104,40 +126,83 @@ def upsert_apps(
     *,
     now: datetime | None = None,
 ) -> int:
-    """Insert or update apps. Returns number of rows touched.
-
-    Each entry: {"appid": int, "name": str, "type": str}
-    Only types "game" and "dlc" are expected; others are ignored by caller.
-    """
+    """Insert or update AppID, name, and type from PICS."""
     now = now or datetime.now(UTC)
     count = 0
 
-    for e in entries:
-        appid = int(e["appid"])
-        name = e["name"]
-        app_type = e["type"]
+    for entry in entries:
+        appid = int(entry["appid"])
+        name = str(entry["name"])
+        app_type = str(entry["type"])
+
         existing = session.get(App, appid)
 
         if existing is None:
             session.add(App(appid=appid, name=name, type=app_type, updated_at=now))
             count += 1
-        else:
-            if existing.name != name or existing.type != app_type:
-                existing.name = name
-                existing.type = app_type
-                existing.updated_at = now
-                count += 1
-            # even if unchanged we could refresh updated_at; keep it only on change
-    session.commit()
+            continue
 
+        if existing.name != name or existing.type != app_type:
+            existing.name = name
+            existing.type = app_type
+            existing.updated_at = now
+            count += 1
+
+    session.commit()
     return count
 
 
-def count_apps(session: Session, app_type: str | None = None) -> int:
+def update_release_data(
+    session: Session,
+    appid: int,
+    release_date: date | None,
+    release_date_precision: str | None,
+    release_date_raw: str | None,
+    release_coming_soon: bool | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Update release metadata for one AppID. Returns whether data changed."""
+    app = session.get(App, appid)
+
+    if app is None:
+        return False
+
+    changed = (
+        app.release_date != release_date
+        or app.release_date_precision != release_date_precision
+        or app.release_date_raw != release_date_raw
+        or app.release_coming_soon != release_coming_soon
+    )
+
+    if changed:
+        app.release_date = release_date
+        app.release_date_precision = release_date_precision
+        app.release_date_raw = release_date_raw
+        app.release_coming_soon = release_coming_soon
+        app.updated_at = now or datetime.now(UTC)
+        session.commit()
+
+    return changed
+
+
+def get_apps_needing_release_update(
+    session: Session,
+    today: date,
+) -> list[App]:
+    """Return apps with no release date or a release date that has arrived."""
+    q = select(App).where(App.release_date.is_(None) | (App.release_date <= today))
+
+    return list(session.scalars(q))
+
+
+def count_apps(
+    session: Session,
+    app_type: str | None = None,
+) -> int:
     q = select(App)
     if app_type:
         q = q.where(App.type == app_type)
-
     return len(session.scalars(q).all())
 
 
