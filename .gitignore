@@ -10,4 +10,4 @@ wheels/
 .venv
 
 # dbs
-crawler/PICS/steam_apps.db
+*.db
