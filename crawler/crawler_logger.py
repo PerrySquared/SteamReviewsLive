@@ -77,7 +77,6 @@ class CrawlerLogger:
         cursor: object,
         new_cursor: object,
         fetch_lasted: float,
-        db_write_lasted: float,
         next_delay: float,
     ) -> None:
         self._log.info(
@@ -90,7 +89,6 @@ class CrawlerLogger:
             cursor,
             new_cursor,
             fetch_lasted,
-            db_write_lasted,
             next_delay,
         )
 

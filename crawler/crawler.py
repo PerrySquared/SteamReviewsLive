@@ -7,6 +7,7 @@ import logging
 import random
 import time
 from collections import deque
+from collections.abc import AsyncGenerator
 from typing import ClassVar, Self
 
 import aiohttp
@@ -64,7 +65,7 @@ class ReviewsCrawler:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
-    async def fetch_all_app_reviews(self, app_id: str) -> None:
+    async def fetch_app_reviews(self, app_id: str) -> AsyncGenerator[list[dict], None]:
         if self.session is None or self.session.closed:
             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
 
@@ -111,9 +112,7 @@ class ReviewsCrawler:
                 self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
                 break
 
-            db_write_started = time.monotonic()
-            await self._write_to_db(app_id, reviews_page)
-            db_write_lasted = time.monotonic() - db_write_started
+            yield reviews_page
 
             pages += 1
             total_reviews += len(reviews_page)
@@ -131,15 +130,10 @@ class ReviewsCrawler:
                 cursor,
                 new_cursor,
                 fetch_lasted,
-                db_write_lasted,
                 next_delay,
             )
 
             await asyncio.sleep(next_delay)
-
-    async def _write_to_db(self, app_id: str, reviews_page: list[dict]) -> None:
-        # TODO: DB write
-        self._log.persist(app_id, len(reviews_page))
 
     async def _fetch_single_page(
         self,
@@ -249,7 +243,7 @@ async def _main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     async with ReviewsCrawler() as crawler:
-        await crawler.fetch_all_app_reviews("1395520")
+        crawler.fetch_app_reviews("1395520")
 
 
 if __name__ == "__main__":
