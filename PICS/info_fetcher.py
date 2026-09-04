@@ -40,7 +40,7 @@ CHECKPOINT = 100_000
 STORE_DELAY = 1.0
 STORE_JITTER = 0.2
 STORE_TIMEOUT = 20
-STORE_RETRY_DELAY = 2.0
+STORE_RETRY_DELAY = 3.0
 
 _DEFAULT_DB = (
     Path(__file__).resolve().parent.parent / "db" / "info" / "steam_apps_info.db"
@@ -188,7 +188,9 @@ def probe_pics(
         app_type = str(common.get("type") or "unknown").lower()
         if app_type not in KEEP_TYPES:
             continue
-        release_state = str(common.get("releasestate") or "unknown").lower()
+
+        release_state = common.get("releasestate")
+
         found.append(
             {
                 "appid": int(appid_str),

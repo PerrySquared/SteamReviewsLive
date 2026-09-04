@@ -50,9 +50,9 @@ class App(Model):
 
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     release_coming_soon: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    release_state: Mapped[str] = mapped_column(
+    release_state: Mapped[str | None] = mapped_column(
         String(16),
-        nullable=False,
+        nullable=True,
         index=True,
     )
     priority: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
@@ -121,7 +121,7 @@ def upsert_apps(
         appid = int(entry["appid"])
         name = str(entry["name"])
         app_type = str(entry["type"])
-        release_state = str(entry["release_state"])
+        release_state = entry["release_state"]
 
         existing = session.get(App, appid)
 
