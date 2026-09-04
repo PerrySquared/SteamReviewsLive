@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
-    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -48,7 +47,7 @@ class App(Model):
     name: Mapped[str] = mapped_column(String, nullable=False)
     type: Mapped[str] = mapped_column(String, nullable=False, index=True)
 
-    release_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
+    release_date_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
     release_coming_soon: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     release_state: Mapped[str | None] = mapped_column(
         String(16),
@@ -156,8 +155,8 @@ def upsert_apps(
 def update_release_data(
     session: Session,
     appid: int,
-    release_date: date | None,
     release_coming_soon: bool | None,
+    release_date_raw: str | None = None,
     *,
     now: datetime | None = None,
 ) -> bool:
@@ -168,11 +167,12 @@ def update_release_data(
         return False
 
     changed = (
-        app.release_date != release_date or app.release_coming_soon != release_coming_soon
+        app.release_coming_soon != release_coming_soon
+        or app.release_date_raw != release_date_raw
     )
 
     if changed:
-        app.release_date = release_date
+        app.release_date_raw = release_date_raw
         app.release_coming_soon = release_coming_soon
         app.updated_at = now or datetime.now(UTC)
         session.commit()
@@ -182,21 +182,15 @@ def update_release_data(
 
 def get_apps_needing_release_update(
     session: Session,
-    today: date,
     *,
     scope: str = "unreleased",
     start_appid: int | None = None,
 ) -> list[App]:
     """Return apps selected for public release-date fetching."""
     if scope == "unreleased":
-        q = select(App).where(
-            App.release_state != "released",
-            App.release_date.is_(None) | (App.release_date <= today),
-        )
+        q = select(App).where(App.release_state != "released")
     elif scope == "missing":
-        q = select(App).where(
-            App.release_date.is_(None),
-        )
+        q = select(App).where(App.release_date_raw.is_(None))
     elif scope == "all":
         q = select(App)
     else:

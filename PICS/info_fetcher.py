@@ -9,10 +9,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import random
-import re
 import sys
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -65,29 +64,13 @@ def login_anonymous(
     return False
 
 
-_MONTHS = {
-    "Jan": 1,
-    "Feb": 2,
-    "Mar": 3,
-    "Apr": 4,
-    "May": 5,
-    "Jun": 6,
-    "Jul": 7,
-    "Aug": 8,
-    "Sep": 9,
-    "Oct": 10,
-    "Nov": 11,
-    "Dec": 12,
-}
-
-
 def parse_release_date(
     release_data: dict | None,
 ) -> tuple[
-    date | None,
     bool | None,
+    str | None,
 ]:
-    """Parse Steam Store release_date metadata."""
+    """Extract ``coming_soon`` and the raw ``date`` string from Store metadata."""
     if not release_data:
         return None, None
 
@@ -101,50 +84,11 @@ def parse_release_date(
     else:
         coming_soon = str(coming_soon_raw).strip().lower() in {"1", "true", "yes"}
 
-    if raw is None:
-        return None, coming_soon
-    raw = str(raw).strip()
-    if not raw:
-        return None, coming_soon
+    raw_clean = str(raw).strip() if raw is not None else None
+    if not raw_clean:
+        return coming_soon, None
 
-    # Exact day, e.g. "6 Apr, 2027".
-    match = re.fullmatch(r"(\d{1,2})\s+([A-Za-z]{3}),\s*(\d{4})", raw)
-
-    if match:
-        day = int(match.group(1))
-        month = _MONTHS.get(match.group(2).title())
-        year = int(match.group(3))
-
-        if month is not None:
-            try:
-                return date(year, month, day), coming_soon
-            except ValueError:
-                pass
-
-    # Month + year, e.g. "Apr 2027".
-    match = re.fullmatch(r"([A-Za-z]{3})\s+(\d{4})", raw)
-
-    if match:
-        month = _MONTHS.get(match.group(1).title())
-        year = int(match.group(2))
-
-        if month is not None:
-            return date(year, month, 1), coming_soon
-
-    # Quarter, e.g. "Q2 2027".
-    match = re.fullmatch(r"Q([1-4])\s+(\d{4})", raw, flags=re.IGNORECASE)
-
-    if match:
-        quarter = int(match.group(1))
-        year = int(match.group(2))
-        first_month = 1 + (quarter - 1) * 3
-        return date(year, first_month, 1), coming_soon
-
-    # Year only, e.g. "2027".
-    if re.fullmatch(r"\d{4}", raw):
-        return date(int(raw), 1, 1), coming_soon
-
-    return None, coming_soon
+    return coming_soon, raw_clean
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -226,8 +170,8 @@ async def fetch_store_release_date(
     http: aiohttp.ClientSession,
     appid: int,
 ) -> tuple[
-    date | None,
     bool | None,
+    str | None,
 ]:
     """Fetch public Store release metadata for one AppID."""
     url = "https://store.steampowered.com/api/appdetails"
@@ -313,19 +257,23 @@ async def update_release_dates(
 
             for index, appid in enumerate(appids, start=1):
                 (
-                    release_date,
                     release_coming_soon,
+                    release_date_raw,
                 ) = await fetch_store_release_date(http, appid)
 
                 if update_release_data(
                     session,
                     appid,
-                    release_date,
                     release_coming_soon,
+                    release_date_raw,
                 ):
                     changed += 1
 
-                _log(f"  Store: {index}/{total} appid={appid} release={release_date}")
+                _log(
+                    f"  Store: {index}/{total} "
+                    f"appid={appid} release={release_date_raw!r} "
+                    f"coming_soon={release_coming_soon}"
+                )
                 await asyncio.sleep(STORE_DELAY + random.uniform(0.0, STORE_JITTER))
 
     return changed
@@ -431,10 +379,8 @@ def update(
 
             games = count_apps(session, "game")
             dlcs = count_apps(session, "dlc")
-            today = datetime.now(UTC).date()
             apps_needing_release_update = get_apps_needing_release_update(
                 session,
-                today,
                 scope=release_scope,
                 start_appid=release_from,
             )
@@ -522,7 +468,7 @@ def main(
             release_scope=args.release_scope,
             vacuum_after=args.vacuum,
         )
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         _log(f"error: {exc}")
         return 1
 
