@@ -48,32 +48,19 @@ class App(Model):
     name: Mapped[str] = mapped_column(String, nullable=False)
     type: Mapped[str] = mapped_column(String, nullable=False, index=True)
 
-    # Parsed public Steam Store release date.
-    #
-    # Examples:
-    #   "6 Apr, 2027" -> 2027-04-06
-    #   "Apr 2027"    -> 2027-04-01
-    #   "Q2 2027"     -> 2027-04-01
-    #   "2027"        -> 2027-01-01
     release_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
-
-    # day / month / quarter / year / unknown
-    release_date_precision: Mapped[str | None] = mapped_column(String(16), nullable=True)
-
-    # Exact string returned by the Steam Store API.
-    release_date_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
-
-    # Steam Store release_date.coming_soon flag.
     release_coming_soon: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-
+    release_state: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        index=True,
+    )
     priority: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(UTC),
     )
-
     recent_entries: Mapped[list[RecentEntry]] = relationship(back_populates="app")
 
 
@@ -126,7 +113,7 @@ def upsert_apps(
     *,
     now: datetime | None = None,
 ) -> int:
-    """Insert or update AppID, name, and type from PICS."""
+    """Insert or update AppID, name, type, and release state from PICS."""
     now = now or datetime.now(UTC)
     count = 0
 
@@ -134,17 +121,31 @@ def upsert_apps(
         appid = int(entry["appid"])
         name = str(entry["name"])
         app_type = str(entry["type"])
+        release_state = str(entry["release_state"])
 
         existing = session.get(App, appid)
 
         if existing is None:
-            session.add(App(appid=appid, name=name, type=app_type, updated_at=now))
+            session.add(
+                App(
+                    appid=appid,
+                    name=name,
+                    type=app_type,
+                    release_state=release_state,
+                    updated_at=now,
+                )
+            )
             count += 1
             continue
 
-        if existing.name != name or existing.type != app_type:
+        if (
+            existing.name != name
+            or existing.type != app_type
+            or existing.release_state != release_state
+        ):
             existing.name = name
             existing.type = app_type
+            existing.release_state = release_state
             existing.updated_at = now
             count += 1
 
@@ -156,29 +157,22 @@ def update_release_data(
     session: Session,
     appid: int,
     release_date: date | None,
-    release_date_precision: str | None,
-    release_date_raw: str | None,
     release_coming_soon: bool | None,
     *,
     now: datetime | None = None,
 ) -> bool:
-    """Update release metadata for one AppID. Returns whether data changed."""
+    """Update public Store release metadata for one AppID."""
     app = session.get(App, appid)
 
     if app is None:
         return False
 
     changed = (
-        app.release_date != release_date
-        or app.release_date_precision != release_date_precision
-        or app.release_date_raw != release_date_raw
-        or app.release_coming_soon != release_coming_soon
+        app.release_date != release_date or app.release_coming_soon != release_coming_soon
     )
 
     if changed:
         app.release_date = release_date
-        app.release_date_precision = release_date_precision
-        app.release_date_raw = release_date_raw
         app.release_coming_soon = release_coming_soon
         app.updated_at = now or datetime.now(UTC)
         session.commit()
@@ -189,9 +183,29 @@ def update_release_data(
 def get_apps_needing_release_update(
     session: Session,
     today: date,
+    *,
+    scope: str = "unreleased",
+    start_appid: int | None = None,
 ) -> list[App]:
-    """Return apps with no release date or a release date that has arrived."""
-    q = select(App).where(App.release_date.is_(None) | (App.release_date <= today))
+    """Return apps selected for public release-date fetching."""
+    if scope == "unreleased":
+        q = select(App).where(
+            App.release_state != "released",
+            App.release_date.is_(None) | (App.release_date <= today),
+        )
+    elif scope == "missing":
+        q = select(App).where(
+            App.release_date.is_(None),
+        )
+    elif scope == "all":
+        q = select(App)
+    else:
+        raise ValueError(f"invalid release scope: {scope}")
+
+    if start_appid is not None:
+        q = q.where(App.appid >= start_appid)
+
+    q = q.order_by(App.appid)
 
     return list(session.scalars(q))
 

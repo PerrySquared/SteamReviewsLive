@@ -1,6 +1,6 @@
 """Fetch Steam games + DLC via anonymous PICS and store in SQLite.
 
-PICS provides AppID, name, and type without a Steam Web API key.
+PICS provides AppID, name, type, and release state without a Steam Web API key.
 The public Steam Store appdetails endpoint provides release-date metadata.
 """
 
@@ -37,10 +37,9 @@ BATCH = 5000
 BATCH_PAUSE = 0.5
 CHECKPOINT = 100_000
 
-STORE_DELAY = 0.7
+STORE_DELAY = 1.0
 STORE_JITTER = 0.2
 STORE_TIMEOUT = 20
-STORE_RETRIES = 3
 STORE_RETRY_DELAY = 2.0
 
 _DEFAULT_DB = (
@@ -86,13 +85,11 @@ def parse_release_date(
     release_data: dict | None,
 ) -> tuple[
     date | None,
-    str | None,
-    str | None,
     bool | None,
 ]:
     """Parse Steam Store release_date metadata."""
     if not release_data:
-        return None, None, None, None
+        return None, None
 
     raw = release_data.get("date")
     coming_soon_raw = release_data.get("coming_soon")
@@ -105,10 +102,10 @@ def parse_release_date(
         coming_soon = str(coming_soon_raw).strip().lower() in {"1", "true", "yes"}
 
     if raw is None:
-        return None, None, None, coming_soon
+        return None, coming_soon
     raw = str(raw).strip()
     if not raw:
-        return None, None, None, coming_soon
+        return None, coming_soon
 
     # Exact day, e.g. "6 Apr, 2027".
     match = re.fullmatch(r"(\d{1,2})\s+([A-Za-z]{3}),\s*(\d{4})", raw)
@@ -120,12 +117,9 @@ def parse_release_date(
 
         if month is not None:
             try:
-                parsed = date(year, month, day)
+                return date(year, month, day), coming_soon
             except ValueError:
-                parsed = None
-
-            if parsed is not None:
-                return parsed, "day", raw, coming_soon
+                pass
 
     # Month + year, e.g. "Apr 2027".
     match = re.fullmatch(r"([A-Za-z]{3})\s+(\d{4})", raw)
@@ -135,7 +129,7 @@ def parse_release_date(
         year = int(match.group(2))
 
         if month is not None:
-            return date(year, month, 1), "month", raw, coming_soon
+            return date(year, month, 1), coming_soon
 
     # Quarter, e.g. "Q2 2027".
     match = re.fullmatch(r"Q([1-4])\s+(\d{4})", raw, flags=re.IGNORECASE)
@@ -144,13 +138,13 @@ def parse_release_date(
         quarter = int(match.group(1))
         year = int(match.group(2))
         first_month = 1 + (quarter - 1) * 3
-        return date(year, first_month, 1), "quarter", raw, coming_soon
+        return date(year, first_month, 1), coming_soon
 
     # Year only, e.g. "2027".
     if re.fullmatch(r"\d{4}", raw):
-        return date(int(raw), 1, 1), "year", raw, coming_soon
+        return date(int(raw), 1, 1), coming_soon
 
-    return None, "unknown", raw, coming_soon
+    return None, coming_soon
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -178,7 +172,12 @@ def probe_pics(
     ids: list[int],
 ) -> list[dict]:
     """Fetch PICS metadata for one batch of AppIDs."""
-    info = client.get_product_info(apps=ids) or {}
+    _log(f"  PICS request: {len(ids)} AppIDs")
+
+    info = client.get_product_info(apps=ids, auto_access_tokens=False) or {}
+
+    _log("  PICS response received")
+
     found: list[dict] = []
 
     for appid_str, data in (info.get("apps") or {}).items():
@@ -189,11 +188,13 @@ def probe_pics(
         app_type = str(common.get("type") or "unknown").lower()
         if app_type not in KEEP_TYPES:
             continue
+        release_state = str(common.get("releasestate") or "unknown").lower()
         found.append(
             {
                 "appid": int(appid_str),
                 "name": name,
                 "type": app_type,
+                "release_state": release_state,
             }
         )
 
@@ -222,79 +223,85 @@ def probe_pics_and_store(
 async def fetch_store_release_date(
     http: aiohttp.ClientSession,
     appid: int,
-) -> tuple[date | None, str | None, str | None, bool | None]:
+) -> tuple[
+    date | None,
+    bool | None,
+]:
     """Fetch public Store release metadata for one AppID."""
     url = "https://store.steampowered.com/api/appdetails"
+    rate_limit_attempt = 0
 
-    for attempt in range(1, STORE_RETRIES + 1):
+    while True:
         try:
             async with http.get(
                 url,
                 params={"appids": appid, "l": "english"},
             ) as response:
                 if response.status == 429:
+                    rate_limit_attempt += 1
+
                     retry_after = parse_retry_after(response.headers.get("Retry-After"))
 
                     if retry_after is None:
-                        retry_after = STORE_RETRY_DELAY * attempt
-
-                    if attempt >= STORE_RETRIES:
-                        _log(
-                            f"store API rate limited for {appid}; "
-                            f"giving up after {attempt} attempts"
+                        retry_after = min(
+                            STORE_RETRY_DELAY * (2 ** (rate_limit_attempt - 1)),
+                            300.0,
                         )
-                        return None, "unknown", None, None
+
+                    body = await response.text()
+                    body = " ".join(body.split())[:500]
+
+                    headers = {
+                        key: value
+                        for key, value in response.headers.items()
+                        if key.lower()
+                        in {
+                            "retry-after",
+                            "server",
+                            "content-type",
+                            "cf-ray",
+                            "x-cache",
+                        }
+                    }
 
                     _log(
-                        f"store API rate limited for {appid}; "
-                        f"retrying in {retry_after:.1f}s"
+                        f"store API 429 for {appid}; "
+                        f"attempt={rate_limit_attempt}; "
+                        f"waiting {retry_after:.1f}s; "
+                        f"headers={headers}; "
+                        f"body={body!r}"
                     )
+
                     await asyncio.sleep(retry_after)
                     continue
 
                 response.raise_for_status()
-
-                payload = await response.json(
-                    content_type=None,
-                )
-
-                result = payload.get(
-                    str(appid),
-                    {},
-                )
+                payload = await response.json(content_type=None)
+                result = payload.get(str(appid), {})
 
                 if not result.get("success"):
-                    return None, "unknown", None, None
+                    _log(f"store API returned success=false for {appid}")
+                    return None, None
 
                 data = result.get("data") or {}
-
                 return parse_release_date(data.get("release_date"))
 
         except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
-            if attempt >= STORE_RETRIES:
-                _log(f"store API failed for {appid}: {exc}")
-                return None, "unknown", None, None
-
-            delay = STORE_RETRY_DELAY * attempt
-
-            _log(f"store API error for {appid}; retrying in {delay:.1f}s: {exc}")
-
-            await asyncio.sleep(delay)
-
-    return None, "unknown", None, None
+            _log(f"store API error for {appid}: {exc}")
+            return None, None
 
 
 async def update_release_dates(
     appids: list[int],
     engine,
 ) -> int:
-    """Fetch release dates sequentially and commit each result immediately."""
+    """Fetch release dates sequentially and commit each result."""
     if not appids:
         _log("release dates: nothing to update")
         return 0
 
     timeout = aiohttp.ClientTimeout(total=STORE_TIMEOUT)
-    headers = {"User-Agent": ("Mozilla/5.0 (compatible; SteamAppInfoFetcher/1.0)")}
+    headers = {"User-Agent": "SteamReviewsInfoDB/0.1"}
     changed = 0
 
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
@@ -305,8 +312,6 @@ async def update_release_dates(
             for index, appid in enumerate(appids, start=1):
                 (
                     release_date,
-                    release_precision,
-                    release_date_raw,
                     release_coming_soon,
                 ) = await fetch_store_release_date(http, appid)
 
@@ -314,15 +319,11 @@ async def update_release_dates(
                     session,
                     appid,
                     release_date,
-                    release_precision,
-                    release_date_raw,
                     release_coming_soon,
                 ):
                     changed += 1
 
-                _log(
-                    f"  Store: {index}/{total} appid={appid} release={release_date_raw!r}"
-                )
+                _log(f"  Store: {index}/{total} appid={appid} release={release_date}")
                 await asyncio.sleep(STORE_DELAY + random.uniform(0.0, STORE_JITTER))
 
     return changed
@@ -333,6 +334,8 @@ def update(
     *,
     scan_to: str | int | None = None,
     scan_from: int | None = None,
+    release_from: int | None = None,
+    release_scope: str = "unreleased",
     vacuum_after: bool = False,
 ) -> dict:
     """Update the Steam app database."""
@@ -427,9 +430,18 @@ def update(
             games = count_apps(session, "game")
             dlcs = count_apps(session, "dlc")
             today = datetime.now(UTC).date()
-            apps_needing_release_update = get_apps_needing_release_update(session, today)
+            apps_needing_release_update = get_apps_needing_release_update(
+                session,
+                today,
+                scope=release_scope,
+                start_appid=release_from,
+            )
             release_appids = [app.appid for app in apps_needing_release_update]
-            _log(f"release-date phase: {len(release_appids)} apps need Store API data")
+            _log(
+                f"release-date phase: {len(release_appids)} "
+                f"apps need Store API data "
+                f"(scope={release_scope})"
+            )
 
             changenumber = meta.changenumber
             scanned_to = meta.scanned_to
@@ -476,7 +488,21 @@ def main(
         "--scan-from",
         type=int,
         default=None,
-        help=("Override scan start (default: continue after last scanned_to)"),
+        help="Override scan start.",
+    )
+
+    parser.add_argument(
+        "--release-from",
+        type=int,
+        default=None,
+        help="Start release-date fetching at this AppID.",
+    )
+
+    parser.add_argument(
+        "--release-scope",
+        choices=("unreleased", "missing", "all"),
+        default="unreleased",
+        help=("Release-date scope: unreleased (default), missing, or all."),
     )
 
     parser.add_argument(
@@ -490,6 +516,8 @@ def main(
             db_path=args.db,
             scan_to=args.scan_to,
             scan_from=args.scan_from,
+            release_from=args.release_from,
+            release_scope=args.release_scope,
             vacuum_after=args.vacuum,
         )
     except Exception as exc:
