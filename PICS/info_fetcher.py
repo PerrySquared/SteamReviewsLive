@@ -39,7 +39,7 @@ CHECKPOINT = 100_000
 STORE_DELAY = 1.0
 STORE_JITTER = 0.2
 STORE_TIMEOUT = 20
-STORE_RETRY_DELAY = 3.0
+STORE_RETRY_DELAY = 15.0
 
 _DEFAULT_DB = (
     Path(__file__).resolve().parent.parent / "db" / "info" / "steam_apps_info.db"
@@ -436,7 +436,7 @@ def main(
         "--scan-from",
         type=int,
         default=None,
-        help="Override scan start.",
+        help="Override PICS scan start.",
     )
 
     parser.add_argument(
