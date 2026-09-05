@@ -10,14 +10,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    create_engine,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
     mapped_column,
     relationship,
-    sessionmaker,
 )
 
 
@@ -180,11 +178,3 @@ class Reaction(Model):
             name="uq_reactions_recommendationid_reaction_type",
         ),
     )
-
-
-def get_engine(db_path: str, echo: bool = False):
-    return create_engine(f"sqlite:///{db_path}", echo=echo)
-
-
-def get_session(engine):
-    return sessionmaker(bind=engine)()
