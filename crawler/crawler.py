@@ -71,7 +71,7 @@ class ReviewsCrawler:
 
         full_endpoint = f"{REVIEWS_API_ENDPOINT}/{app_id}"
         parameters = {**self.QUERY_PARAMETERS_BASE}
-        delay_between_pages = 0.7
+        delay_between_pages = 0.9
         seen_cursors: deque[str] = deque(maxlen=50)
         pages = 0
         total_reviews = 0
@@ -145,7 +145,7 @@ class ReviewsCrawler:
         assert self.session is not None
 
         attempt = 0
-        base_delay = 1.0
+        base_delay = 10.0
         max_delay = 300
         cursor = parameters.get("cursor")
 
@@ -202,7 +202,7 @@ class ReviewsCrawler:
             0 - do not retry
             float - time to sleep before retrying
         """
-        delay_mult = 1.6
+        delay_mult = 1.8
 
         if isinstance(result, aiohttp.ClientResponse):
             if result.status == 200:
@@ -215,8 +215,8 @@ class ReviewsCrawler:
                 else:
                     wait = base_delay
 
-                # even if retry-after time is lower than 5, we pick 5 just in case
-                return min(max(wait, 5), max_delay) + random.uniform(0, 0.2)
+                # even if retry-after time is lower than 5, add 5s just in case
+                return wait + 5 + random.uniform(0, 0.2)
 
             if 500 <= result.status < 600:
                 return min(
