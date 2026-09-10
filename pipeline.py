@@ -74,7 +74,7 @@ Remote mode (Hugging Face):
 - Upload the final info.db
 - Upload the final checkpoint.json
 - (Parquet fragments were uploaded by the writer immediately after each app,
-   or uploaded in a final batch – choose one strategy and stay consistent)
+   or uploaded in a final batch - choose one strategy and stay consistent)
 
 # ---------------------------------------------------------------------------
 # Notes
@@ -93,3 +93,12 @@ Remote mode (Hugging Face):
     "updated_at": "ISO-8601"
   }
 """
+
+from crawler.crawler import ReviewsCrawler
+from db.writer import Writer
+
+
+async def gather_reviews_for_one_app(appid, path):
+    async with Writer(appid, path, "local") as writer, ReviewsCrawler() as crawler:
+        async for page in crawler.fetch_app_reviews(str(appid)):
+            await writer.write_to_reviews_db(page)
