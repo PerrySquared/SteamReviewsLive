@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -10,7 +10,7 @@ from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 
 
 class Writer:
-    _DEFAULT_DB_PATH = Path(__file__).resolve().parent / "apps"
+    _DEFAULT_DB_PATH: ClassVar[Path] = Path(__file__).resolve().parent / "apps"
 
     def __init__(
         self,
