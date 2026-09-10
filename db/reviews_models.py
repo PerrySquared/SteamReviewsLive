@@ -85,21 +85,23 @@ class Review(Model):
     last_played: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     deck_playtime_at_review: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    language: Mapped[str] = mapped_column(String(20))
-    review: Mapped[str] = mapped_column(Text)
-    timestamp_created: Mapped[int] = mapped_column(BigInteger)
-    timestamp_updated: Mapped[int] = mapped_column(BigInteger)
+    language: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    review: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timestamp_created: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    timestamp_updated: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     voted_up: Mapped[bool] = mapped_column(Boolean)
-    votes_up: Mapped[int] = mapped_column(Integer)
-    votes_funny: Mapped[int] = mapped_column(Integer)
-    weighted_vote_score: Mapped[str] = mapped_column(String(32))
-    comment_count: Mapped[int] = mapped_column(Integer)
+    votes_up: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    votes_funny: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    weighted_vote_score: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    comment_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    steam_purchase: Mapped[bool] = mapped_column(Boolean)
-    received_for_free: Mapped[bool] = mapped_column(Boolean)
+    steam_purchase: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    received_for_free: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     refunded: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    written_during_early_access: Mapped[bool] = mapped_column(Boolean)
+    written_during_early_access: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True
+    )
     primarily_steam_deck: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     developer_response: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -164,8 +166,8 @@ class Reaction(Model):
         ForeignKey("reviews.recommendationid"),
         index=True,
     )
-    reaction_type: Mapped[int] = mapped_column(Integer)
-    count: Mapped[int] = mapped_column(Integer)
+    reaction_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     review: Mapped[Review] = relationship(
         back_populates="reactions",
