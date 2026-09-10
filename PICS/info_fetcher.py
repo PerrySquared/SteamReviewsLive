@@ -14,402 +14,324 @@ import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import ClassVar
 
 import aiohttp
 from steam.client import SteamClient
 from steam.enums import EResult
 
-from db.info_models import (
-    count_apps,
-    get_apps_needing_release_update,
-    get_meta,
-    get_session,
-    make_engine,
-    update_release_data,
-    upsert_apps,
-    vacuum,
-)
-
-KEEP_TYPES = {"game", "dlc"}
-
-BATCH = 5000
-BATCH_PAUSE = 0.5
-CHECKPOINT = 100_000
-
-STORE_DELAY = 1.0
-STORE_JITTER = 0.2
-STORE_TIMEOUT = 20
-STORE_RETRY_DELAY = 15.0
-
-_DEFAULT_DB = (
-    Path(__file__).resolve().parent.parent / "db" / "info" / "steam_apps_info.db"
-)
+from db.info_models import InfoDatabase
 
 
-def _log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
+class InfoFetcher:
+    """Coordinate PICS, Store API, and info-database updates."""
 
+    KEEP_TYPES: ClassVar[set[str]] = {"game", "dlc"}
+    BATCH: ClassVar[int] = 5000
+    BATCH_PAUSE: ClassVar[float] = 0.5
+    CHECKPOINT: ClassVar[int] = 100_000
+    STORE_DELAY: ClassVar[float] = 1.0
+    STORE_JITTER: ClassVar[float] = 0.2
+    STORE_TIMEOUT: ClassVar[int] = 20
+    STORE_RETRY_DELAY: ClassVar[float] = 15.0
+    DEFAULT_DB: ClassVar[Path] = (
+        Path(__file__).resolve().parent.parent / "db" / "info" / "steam_apps_info.db"
+    )
 
-def login_anonymous(
-    client: SteamClient,
-    max_attempts: int = 5,
-) -> bool:
-    for attempt in range(1, max_attempts + 1):
-        if client.anonymous_login() == EResult.OK:
-            return True
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else self.DEFAULT_DB
 
-        _log(f"anonymous login failed (attempt {attempt}), retrying…")
-        time.sleep(5 * attempt)
+    @staticmethod
+    def _log(msg: str) -> None:
+        print(msg, file=sys.stderr, flush=True)
 
-    return False
+    def login_anonymous(self, client: SteamClient, max_attempts: int = 5) -> bool:
+        for attempt in range(1, max_attempts + 1):
+            if client.anonymous_login() == EResult.OK:
+                return True
+            self._log(f"anonymous login failed (attempt {attempt}), retrying…")
+            time.sleep(5 * attempt)
+        return False
 
-
-def parse_release_date(
-    release_data: dict | None,
-) -> tuple[
-    bool | None,
-    str | None,
-]:
-    """Extract ``coming_soon`` and the raw ``date`` string from Store metadata."""
-    if not release_data:
-        return None, None
-
-    raw = release_data.get("date")
-    coming_soon_raw = release_data.get("coming_soon")
-
-    if coming_soon_raw is None:
-        coming_soon = None
-    elif isinstance(coming_soon_raw, bool):
-        coming_soon = coming_soon_raw
-    else:
-        coming_soon = str(coming_soon_raw).strip().lower() in {"1", "true", "yes"}
-
-    raw_clean = str(raw).strip() if raw is not None else None
-    if not raw_clean:
-        return coming_soon, None
-
-    return coming_soon, raw_clean
-
-
-def parse_retry_after(value: str | None) -> float | None:
-    """Parse Retry-After as seconds or an HTTP-date."""
-    if value is None:
-        return None
-    value = value.strip()
-
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        pass
-
-    try:
-        retry_at = parsedate_to_datetime(value)
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=UTC)
-        return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def probe_pics(
-    client: SteamClient,
-    ids: list[int],
-) -> list[dict]:
-    """Fetch PICS metadata for one batch of AppIDs."""
-    _log(f"  PICS request: {len(ids)} AppIDs")
-
-    info = client.get_product_info(apps=ids, auto_access_tokens=False) or {}
-
-    _log("  PICS response received")
-
-    found: list[dict] = []
-
-    for appid_str, data in (info.get("apps") or {}).items():
-        common = data.get("common") or {}
-        name = common.get("name")
-        if not name:
-            continue
-        app_type = str(common.get("type") or "unknown").lower()
-        if app_type not in KEEP_TYPES:
-            continue
-
-        release_state = common.get("releasestate")
-
-        found.append(
-            {
-                "appid": int(appid_str),
-                "name": name,
-                "type": app_type,
-                "release_state": release_state,
-            }
-        )
-
-    return found
-
-
-def probe_pics_and_store(
-    session,
-    client: SteamClient,
-    ids: list[int],
-) -> int:
-    """Fetch PICS in batches and commit each batch immediately."""
-    total = 0
-
-    for i in range(0, len(ids), BATCH):
-        chunk = ids[i : i + BATCH]
-        entries = probe_pics(client, chunk)
-        total += upsert_apps(session, entries)
-        done = min(i + BATCH, len(ids))
-        _log(f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated")
-        time.sleep(BATCH_PAUSE)
-
-    return total
-
-
-async def fetch_store_release_date(
-    http: aiohttp.ClientSession,
-    appid: int,
-) -> tuple[
-    bool | None,
-    str | None,
-]:
-    """Fetch public Store release metadata for one AppID."""
-    url = "https://store.steampowered.com/api/appdetails"
-    rate_limit_attempt = 0
-
-    while True:
-        try:
-            async with http.get(
-                url,
-                params={"appids": appid, "l": "english"},
-            ) as response:
-                if response.status == 429:
-                    rate_limit_attempt += 1
-
-                    retry_after = parse_retry_after(response.headers.get("Retry-After"))
-
-                    if retry_after is None:
-                        retry_after = min(
-                            STORE_RETRY_DELAY * (2 ** (rate_limit_attempt - 1)),
-                            300.0,
-                        )
-
-                    body = await response.text()
-                    body = " ".join(body.split())[:500]
-
-                    headers = {
-                        key: value
-                        for key, value in response.headers.items()
-                        if key.lower()
-                        in {
-                            "retry-after",
-                            "server",
-                            "content-type",
-                            "cf-ray",
-                            "x-cache",
-                        }
-                    }
-
-                    _log(
-                        f"store API 429 for {appid}; "
-                        f"attempt={rate_limit_attempt}; "
-                        f"waiting {retry_after:.1f}s; "
-                        f"headers={headers}; "
-                        f"body={body!r}"
-                    )
-
-                    await asyncio.sleep(retry_after)
-                    continue
-
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
-                result = payload.get(str(appid), {})
-
-                if not result.get("success"):
-                    _log(f"store API returned success=false for {appid}")
-                    return None, None
-
-                data = result.get("data") or {}
-                return parse_release_date(data.get("release_date"))
-
-        except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
-            _log(f"store API error for {appid}: {exc}")
+    @staticmethod
+    def parse_release_date(
+        release_data: dict | None,
+    ) -> tuple[bool | None, str | None]:
+        if not release_data:
             return None, None
 
+        coming_soon_raw = release_data.get("coming_soon")
+        if coming_soon_raw is None:
+            coming_soon = None
+        elif isinstance(coming_soon_raw, bool):
+            coming_soon = coming_soon_raw
+        else:
+            coming_soon = str(coming_soon_raw).strip().lower() in {"1", "true", "yes"}
 
-async def update_release_dates(
-    appids: list[int],
-    engine,
-) -> int:
-    """Fetch release dates sequentially and commit each result."""
-    if not appids:
-        _log("release dates: nothing to update")
-        return 0
+        raw = release_data.get("date")
+        raw_clean = str(raw).strip() if raw is not None else None
+        return coming_soon, raw_clean or None
 
-    timeout = aiohttp.ClientTimeout(total=STORE_TIMEOUT)
-    headers = {"User-Agent": "SteamReviewsInfoDB/0.1"}
-    changed = 0
+    @staticmethod
+    def parse_retry_after(value: str | None) -> float | None:
+        if value is None:
+            return None
+        value = value.strip()
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            pass
 
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
-        Session = get_session(engine)
-        with Session() as session:
-            total = len(appids)
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
-            for index, appid in enumerate(appids, start=1):
-                (
-                    release_coming_soon,
-                    release_date_raw,
-                ) = await fetch_store_release_date(http, appid)
+    def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
+        self._log(f"  PICS request: {len(ids)} AppIDs")
+        info = client.get_product_info(apps=ids, auto_access_tokens=False) or {}
+        self._log("  PICS response received")
+        found: list[dict] = []
 
-                if update_release_data(
-                    session,
-                    appid,
-                    release_coming_soon,
-                    release_date_raw,
-                ):
-                    changed += 1
+        for appid_str, data in (info.get("apps") or {}).items():
+            common = data.get("common") or {}
+            name = common.get("name")
+            if not name:
+                continue
+            app_type = str(common.get("type") or "unknown").lower()
+            if app_type not in self.KEEP_TYPES:
+                continue
+            found.append(
+                {
+                    "appid": int(appid_str),
+                    "name": name,
+                    "type": app_type,
+                    "release_state": common.get("releasestate"),
+                }
+            )
+        return found
 
-                _log(
-                    f"  Store: {index}/{total} "
-                    f"appid={appid} release={release_date_raw!r} "
-                    f"coming_soon={release_coming_soon}"
-                )
-                await asyncio.sleep(STORE_DELAY + random.uniform(0.0, STORE_JITTER))
+    def probe_pics_and_store(
+        self,
+        session,
+        database: InfoDatabase,
+        client: SteamClient,
+        ids: list[int],
+    ) -> int:
+        total = 0
+        for i in range(0, len(ids), self.BATCH):
+            chunk = ids[i : i + self.BATCH]
+            entries = self.probe_pics(client, chunk)
+            total += database.upsert_apps(session, entries)
+            done = min(i + self.BATCH, len(ids))
+            self._log(
+                f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated"
+            )
+            time.sleep(self.BATCH_PAUSE)
+        return total
 
-    return changed
+    async def fetch_store_release_date(
+        self,
+        http: aiohttp.ClientSession,
+        appid: int,
+    ) -> tuple[bool | None, str | None]:
+        url = "https://store.steampowered.com/api/appdetails"
+        rate_limit_attempt = 0
+        while True:
+            try:
+                async with http.get(
+                    url,
+                    params={"appids": appid, "l": "english"},
+                ) as response:
+                    if response.status == 429:
+                        rate_limit_attempt += 1
+                        retry_after = self.parse_retry_after(
+                            response.headers.get("Retry-After")
+                        )
+                        if retry_after is None:
+                            retry_after = min(
+                                self.STORE_RETRY_DELAY * (2 ** (rate_limit_attempt - 1)),
+                                300.0,
+                            )
+                        body = " ".join((await response.text()).split())[:500]
+                        headers = {
+                            key: value
+                            for key, value in response.headers.items()
+                            if key.lower()
+                            in {
+                                "retry-after",
+                                "server",
+                                "content-type",
+                                "cf-ray",
+                                "x-cache",
+                            }
+                        }
+                        self._log(
+                            f"store API 429 for {appid}; attempt={rate_limit_attempt}; "
+                            f"waiting {retry_after:.1f}s; headers={headers}; body={body!r}"
+                        )
+                        await asyncio.sleep(retry_after)
+                        continue
 
+                    response.raise_for_status()
+                    payload = await response.json(content_type=None)
+                    result = payload.get(str(appid), {})
+                    if not result.get("success"):
+                        self._log(f"store API returned success=false for {appid}")
+                        return None, None
+                    data = result.get("data") or {}
+                    return self.parse_release_date(data.get("release_date"))
+            except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
+                self._log(f"store API error for {appid}: {exc}")
+                return None, None
 
-def update(
-    db_path: str | Path | None = None,
-    *,
-    scan_to: str | int | None = None,
-    scan_from: int | None = None,
-    release_from: int | None = None,
-    release_scope: str = "unreleased",
-    vacuum_after: bool = False,
-) -> dict:
-    """Update the Steam app database."""
-    db_path = Path(db_path) if db_path is not None else _DEFAULT_DB
+    async def update_release_dates(
+        self,
+        appids: list[int],
+        database: InfoDatabase,
+    ) -> int:
+        if not appids:
+            self._log("release dates: nothing to update")
+            return 0
 
-    engine = make_engine(db_path)
-    Session = get_session(engine)
-    client = SteamClient()
-
-    if not login_anonymous(client):
-        raise RuntimeError("anonymous Steam login failed after retries")
-
-    upserted = 0
-
-    try:
-        with Session() as session:
-            meta = get_meta(session)
-
-            # PICS incremental update.
-            if meta.changenumber:
-                changes = client.get_changes_since(
-                    meta.changenumber,
-                    app_changes=True,
-                    package_changes=False,
-                )
-
-                changed_ids = [change.appid for change in (changes.app_changes or [])]
-                if getattr(changes, "force_full_app_update", False):
-                    _log(
-                        "warning: changenumber too old, "
-                        "PICS demands a full update — "
-                        "re-run with scan_to to rebuild"
+        changed = 0
+        timeout = aiohttp.ClientTimeout(total=self.STORE_TIMEOUT)
+        headers = {"User-Agent": "SteamReviewsInfoDB/0.1"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
+            with database.session() as session:
+                for index, appid in enumerate(appids, start=1):
+                    coming_soon, date_raw = await self.fetch_store_release_date(
+                        http, appid
                     )
+                    if database.update_release_data(
+                        session, appid, coming_soon, date_raw
+                    ):
+                        changed += 1
+                    self._log(
+                        f"  Store: {index}/{len(appids)} appid={appid} "
+                        f"release={date_raw!r} coming_soon={coming_soon}"
+                    )
+                    await asyncio.sleep(
+                        self.STORE_DELAY + random.uniform(0.0, self.STORE_JITTER)
+                    )
+        return changed
 
-                _log(
-                    f"incremental: {len(changed_ids)} "
-                    f"changed apps since "
-                    f"changenumber {meta.changenumber}"
-                )
+    def update(
+        self,
+        *,
+        scan_to: str | int | None = None,
+        scan_from: int | None = None,
+        release_from: int | None = None,
+        release_scope: str = "unreleased",
+        vacuum_after: bool = False,
+    ) -> dict:
+        database = InfoDatabase(self.db_path)
+        client = SteamClient()
+        if not self.login_anonymous(client):
+            database.close()
+            raise RuntimeError("anonymous Steam login failed after retries")
 
-                if changed_ids:
-                    upserted += probe_pics_and_store(session, client, changed_ids)
+        upserted = 0
+        try:
+            with database.session() as session:
+                meta = database.get_meta(session)
 
-                meta.changenumber = changes.current_change_number
-                session.commit()
-
-            else:
-                baseline = client.get_changes_since(
-                    1,
-                    app_changes=True,
-                    package_changes=False,
-                ).current_change_number
-
-                meta.changenumber = baseline
-                session.commit()
-
-                _log(f"baseline changenumber set to {baseline}")
-
-            # Full ID-space bootstrap.
-            if scan_to is not None and str(scan_to) not in ("0", ""):
-                auto = str(scan_to).lower() == "auto"
-
-                ceiling = 100_000_000 if auto else int(scan_to)
-
-                start = scan_from if scan_from is not None else meta.scanned_to + 1
-
-                _log(
-                    f"scanning ids from {start}"
-                    + (" until they run out" if auto else f" to {ceiling}")
-                )
-
-                empty_streak = 0
-                for chunk_start in range(start, ceiling + 1, CHECKPOINT):
-                    chunk_end = min(chunk_start + CHECKPOINT - 1, ceiling)
-                    ids = list(range(chunk_start, chunk_end + 1))
-                    n = probe_pics_and_store(session, client, ids)
-                    upserted += n
-                    meta.scanned_to = max(meta.scanned_to, chunk_end)
+                if meta.changenumber:
+                    changes = client.get_changes_since(
+                        meta.changenumber,
+                        app_changes=True,
+                        package_changes=False,
+                    )
+                    changed_ids = [change.appid for change in (changes.app_changes or [])]
+                    if getattr(changes, "force_full_app_update", False):
+                        self._log(
+                            "warning: changenumber too old, PICS demands a full "
+                            "update — re-run with scan_to to rebuild"
+                        )
+                    self._log(
+                        f"incremental: {len(changed_ids)} changed apps since "
+                        f"changenumber {meta.changenumber}"
+                    )
+                    if changed_ids:
+                        upserted += self.probe_pics_and_store(
+                            session, database, client, changed_ids
+                        )
+                    meta.changenumber = changes.current_change_number
                     session.commit()
+                else:
+                    baseline = client.get_changes_since(
+                        1,
+                        app_changes=True,
+                        package_changes=False,
+                    ).current_change_number
+                    meta.changenumber = baseline
+                    session.commit()
+                    self._log(f"baseline changenumber set to {baseline}")
 
-                    _log(f"checkpoint: scanned to {chunk_end} ({n} PICS rows changed)")
+                if scan_to is not None and str(scan_to) not in ("0", ""):
+                    auto = str(scan_to).lower() == "auto"
+                    ceiling = 100_000_000 if auto else int(scan_to)
+                    start = (
+                        scan_from if scan_from is not None else int(meta.scanned_to) + 1
+                    )
+                    self._log(
+                        f"scanning ids from {start}"
+                        + (" until they run out" if auto else f" to {ceiling}")
+                    )
+                    empty_streak = 0
+                    for chunk_start in range(start, ceiling + 1, self.CHECKPOINT):
+                        chunk_end = min(chunk_start + self.CHECKPOINT - 1, ceiling)
+                        ids = list(range(chunk_start, chunk_end + 1))
+                        count = self.probe_pics_and_store(session, database, client, ids)
+                        upserted += count
+                        meta.scanned_to = max(meta.scanned_to, chunk_end)
+                        session.commit()
+                        self._log(
+                            f"checkpoint: scanned to {chunk_end} "
+                            f"({count} PICS rows changed)"
+                        )
+                        if auto:
+                            empty_streak = empty_streak + 1 if count == 0 else 0
+                            if empty_streak >= 2:
+                                self._log("id space exhausted, stopping scan")
+                                break
 
-                    if auto:
-                        if n == 0:
-                            empty_streak += 1
-                        else:
-                            empty_streak = 0
-                        if empty_streak >= 2:
-                            _log("id space exhausted, stopping scan")
-                            break
+                games = database.count_apps(session, "game")
+                dlcs = database.count_apps(session, "dlc")
+                release_apps = database.get_apps_needing_release_update(
+                    session,
+                    scope=release_scope,
+                    start_appid=release_from,
+                )
+                release_appids = [int(app.appid) for app in release_apps]
+                self._log(
+                    f"release-date phase: {len(release_appids)} apps need Store API "
+                    f"data (scope={release_scope})"
+                )
+                changenumber = meta.changenumber
+                scanned_to = meta.scanned_to
+        finally:
+            client.logout()
 
-            games = count_apps(session, "game")
-            dlcs = count_apps(session, "dlc")
-            apps_needing_release_update = get_apps_needing_release_update(
-                session,
-                scope=release_scope,
-                start_appid=release_from,
+        try:
+            release_updated = asyncio.run(
+                self.update_release_dates(release_appids, database)
             )
-            release_appids = [app.appid for app in apps_needing_release_update]
-            _log(
-                f"release-date phase: {len(release_appids)} "
-                f"apps need Store API data "
-                f"(scope={release_scope})"
-            )
-
-            changenumber = meta.changenumber
-            scanned_to = meta.scanned_to
-
-    finally:
-        client.logout()
-
-    release_updated = asyncio.run(update_release_dates(release_appids, engine))
-
-    if vacuum_after:
-        vacuum(engine)
-
-    return {
-        "changenumber": changenumber,
-        "scanned_to": scanned_to,
-        "games": games,
-        "dlcs": dlcs,
-        "upserted": upserted,
-        "release_updated": release_updated,
-    }
+            if vacuum_after:
+                database.vacuum()
+            return {
+                "changenumber": changenumber,
+                "scanned_to": scanned_to,
+                "games": games,
+                "dlcs": dlcs,
+                "upserted": upserted,
+                "release_updated": release_updated,
+            }
+        finally:
+            database.close()
 
 
 def main(
@@ -460,8 +382,7 @@ def main(
     args = parser.parse_args(argv)
 
     try:
-        result = update(
-            db_path=args.db,
+        result = InfoFetcher(args.db).update(
             scan_to=args.scan_to,
             scan_from=args.scan_from,
             release_from=args.release_from,
@@ -469,10 +390,10 @@ def main(
             vacuum_after=args.vacuum,
         )
     except (OSError, RuntimeError, ValueError) as exc:
-        _log(f"error: {exc}")
+        InfoFetcher._log(f"error: {exc}")
         return 1
 
-    _log(
+    InfoFetcher._log(
         f"done — games={result['games']} "
         f"dlcs={result['dlcs']} "
         f"upserted={result['upserted']} "

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Self
 
 from sqlalchemy import (
     BigInteger,
@@ -84,137 +85,134 @@ class Meta(Model):
     scanned_to: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
-def make_engine(db_path: str | Path):
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    url = f"sqlite:///{path.resolve()}"
-    engine = create_engine(url, echo=False)
-    Model.metadata.create_all(engine)
-    return engine
+class InfoDatabase:
+    """Own the SQLite engine and sessions used by the info database."""
 
+    def __init__(self, db_path: str | Path) -> None:
+        path = Path(db_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.engine = create_engine(f"sqlite:///{path.resolve()}", echo=False)
+        Model.metadata.create_all(self.engine)
+        self._session_factory = sessionmaker(
+            bind=self.engine,
+            expire_on_commit=False,
+        )
 
-def get_session(engine):
-    return sessionmaker(bind=engine, expire_on_commit=False)
+    def session(self) -> Session:
+        return self._session_factory()
 
+    def close(self) -> None:
+        self.engine.dispose()
 
-def get_meta(session: Session) -> Meta:
-    row = session.get(Meta, 1)
-    if row is None:
-        row = Meta(id=1, changenumber=0, scanned_to=0)
-        session.add(row)
-        session.commit()
-    return row
+    def __enter__(self) -> Self:
+        return self
 
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
-def upsert_apps(
-    session: Session,
-    entries: Iterable[dict],
-    *,
-    now: datetime | None = None,
-) -> int:
-    """Insert or update AppID, name, type, and release state from PICS."""
-    now = now or datetime.now(UTC)
-    count = 0
+    def get_meta(self, session: Session) -> Meta:
+        row = session.get(Meta, 1)
+        if row is None:
+            row = Meta(id=1, changenumber=0, scanned_to=0)
+            session.add(row)
+            session.commit()
+        return row
 
-    for entry in entries:
-        appid = int(entry["appid"])
-        name = str(entry["name"])
-        app_type = str(entry["type"])
-        release_state = entry["release_state"]
+    def upsert_apps(
+        self,
+        session: Session,
+        entries: Iterable[dict],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        now = now or datetime.now(UTC)
+        count = 0
 
-        existing = session.get(App, appid)
+        for entry in entries:
+            appid = int(entry["appid"])
+            name = str(entry["name"])
+            app_type = str(entry["type"])
+            release_state = entry["release_state"]
+            existing = session.get(App, appid)
 
-        if existing is None:
-            session.add(
-                App(
-                    appid=appid,
-                    name=name,
-                    type=app_type,
-                    release_state=release_state,
-                    updated_at=now,
+            if existing is None:
+                session.add(
+                    App(
+                        appid=appid,
+                        name=name,
+                        type=app_type,
+                        release_state=release_state,
+                        updated_at=now,
+                    )
                 )
-            )
-            count += 1
-            continue
+                count += 1
+                continue
 
-        if (
-            existing.name != name
-            or existing.type != app_type
-            or existing.release_state != release_state
-        ):
-            existing.name = name
-            existing.type = app_type
-            existing.release_state = release_state
-            existing.updated_at = now
-            count += 1
+            if (
+                existing.name != name
+                or existing.type != app_type
+                or existing.release_state != release_state
+            ):
+                existing.name = name
+                existing.type = app_type
+                existing.release_state = release_state
+                existing.updated_at = now
+                count += 1
 
-    session.commit()
-    return count
-
-
-def update_release_data(
-    session: Session,
-    appid: int,
-    release_coming_soon: bool | None,
-    release_date_raw: str | None = None,
-    *,
-    now: datetime | None = None,
-) -> bool:
-    """Update public Store release metadata for one AppID."""
-    app = session.get(App, appid)
-
-    if app is None:
-        return False
-
-    changed = (
-        app.release_coming_soon != release_coming_soon
-        or app.release_date_raw != release_date_raw
-    )
-
-    if changed:
-        app.release_date_raw = release_date_raw
-        app.release_coming_soon = release_coming_soon
-        app.updated_at = now or datetime.now(UTC)
         session.commit()
+        return count
 
-    return changed
+    def update_release_data(
+        self,
+        session: Session,
+        appid: int,
+        release_coming_soon: bool | None,
+        release_date_raw: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        app = session.get(App, appid)
+        if app is None:
+            return False
 
+        changed = (
+            app.release_coming_soon != release_coming_soon
+            or app.release_date_raw != release_date_raw
+        )
+        if changed:
+            app.release_date_raw = release_date_raw
+            app.release_coming_soon = release_coming_soon
+            app.updated_at = now or datetime.now(UTC)
+            session.commit()
+        return changed
 
-def get_apps_needing_release_update(
-    session: Session,
-    *,
-    scope: str = "unreleased",
-    start_appid: int | None = None,
-) -> list[App]:
-    """Return apps selected for public release-date fetching."""
-    if scope == "unreleased":
-        q = select(App).where(App.release_state != "released")
-    elif scope == "missing":
-        q = select(App).where(App.release_date_raw.is_(None))
-    elif scope == "all":
-        q = select(App)
-    else:
-        raise ValueError(f"invalid release scope: {scope}")
+    def get_apps_needing_release_update(
+        self,
+        session: Session,
+        *,
+        scope: str = "unreleased",
+        start_appid: int | None = None,
+    ) -> list[App]:
+        if scope == "unreleased":
+            query = select(App).where(App.release_state != "released")
+        elif scope == "missing":
+            query = select(App).where(App.release_date_raw.is_(None))
+        elif scope == "all":
+            query = select(App)
+        else:
+            raise ValueError(f"invalid release scope: {scope}")
 
-    if start_appid is not None:
-        q = q.where(App.appid >= start_appid)
+        if start_appid is not None:
+            query = query.where(App.appid >= start_appid)
+        return list(session.scalars(query.order_by(App.appid)))
 
-    q = q.order_by(App.appid)
+    def count_apps(self, session: Session, app_type: str | None = None) -> int:
+        query = select(App)
+        if app_type:
+            query = query.where(App.type == app_type)
+        return len(session.scalars(query).all())
 
-    return list(session.scalars(q))
-
-
-def count_apps(
-    session: Session,
-    app_type: str | None = None,
-) -> int:
-    q = select(App)
-    if app_type:
-        q = q.where(App.type == app_type)
-    return len(session.scalars(q).all())
-
-
-def vacuum(engine) -> None:
-    with engine.connect() as conn:
-        conn.execute(text("VACUUM"))
-        conn.commit()
+    def vacuum(self) -> None:
+        with self.engine.connect() as connection:
+            connection.execute(text("VACUUM"))
+            connection.commit()
