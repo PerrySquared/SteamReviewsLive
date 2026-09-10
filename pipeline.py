@@ -94,11 +94,16 @@ Remote mode (Hugging Face):
   }
 """
 
+from pathlib import Path
+from typing import Literal
+
 from crawler.crawler import ReviewsCrawler
 from db.writer import Writer
 
 
-async def gather_reviews_for_one_app(appid, path):
-    async with Writer(appid, path, "local") as writer, ReviewsCrawler() as crawler:
+async def gather_reviews_for_one_app(
+    appid: str, path: str | Path | None, workspace: Literal["local", "remote"] = "local"
+):
+    async with Writer(appid, path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(str(appid)):
             await writer.write_to_reviews_db(page)
