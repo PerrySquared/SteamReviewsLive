@@ -81,7 +81,7 @@ class CrawlerLogger:
     ) -> None:
         self._log.info(
             "page saved app_id=%s page=%d count=%d total=%d \n"
-            "cursor=%s -> %s fetch=%.2fs write=%.2fs delay=%.2fs \n",
+            "cursor=%s -> %s fetch=%.2fs delay=%.2fs \n",
             app_id,
             page,
             count,
