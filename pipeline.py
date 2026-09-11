@@ -101,6 +101,7 @@ from sqlalchemy import select
 
 from crawler.crawler import ReviewsCrawler
 from db.info_models import App, InfoDatabase
+from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 
 BASE_PATH = Path(__file__).resolve().parent
@@ -120,7 +121,7 @@ def get_filtered_appids(
         return get_filtered_appids_remote(base_path, min_priority)
 
 
-def get_filtered_appids_local(base_path: str | Path, min_priority: int | None):
+def get_filtered_appids_local(base_path: str | Path, min_priority: int):
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
 
     with InfoDatabase(info_db_path) as database, database.session() as session:
@@ -129,7 +130,7 @@ def get_filtered_appids_local(base_path: str | Path, min_priority: int | None):
         return session.scalars(rows).all()
 
 
-def get_filtered_appids_remote(base_path: str | Path, min_priority: int | None):
+def get_filtered_appids_remote(base_path: str | Path, min_priority: int):
     pass
 
 
@@ -143,11 +144,15 @@ async def gather_reviews_for_one_app(
     workspace: Literal["local", "remote"] = "local",
     until_timestamp: int | None = None,
 ) -> bool:
+    priority_calculator = PriorityCalculator()
+
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
+            priority_calculator.process_page(page)
             write_recent_entries(page)
             await writer.write_to_reviews_db(page)
 
+    priority_calculator.calculate_priority()
     write_checkpoint(appid)
     return True
 
