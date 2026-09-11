@@ -98,12 +98,69 @@ from pathlib import Path
 from typing import Literal
 
 from crawler.crawler import ReviewsCrawler
+from db.info_models import App, InfoDatabase
 from db.writer import Writer
+
+BASE_PATH = Path(__file__).resolve().parent
+
+
+def get_filtered_appids(
+    workspace: Literal["local", "remote"],
+    min_priority: int | None,
+    base_path: str | Path = BASE_PATH,
+):
+    if min_priority is None:
+        min_priority = 0
+
+    if workspace == "local":
+        return get_filtered_appids_local(base_path, min_priority)
+    if workspace == "remote":
+        return get_filtered_appids_remote(base_path, min_priority)
+
+
+def get_filtered_appids_local(base_path: str | Path, min_priority: int | None):
+    info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+
+    with InfoDatabase(info_db_path) as database, database.session() as session:
+        rows = (
+            session.query(App.appid)
+            .filter(App.priority >= min_priority)
+            .order_by(App.appid)
+            .all()
+        )
+        return [appid for (appid,) in rows]
+
+
+def get_filtered_appids_remote(base_path: str | Path, min_priority: int | None):
+    pass
+
+
+def iterate_over_apps(path: str | Path | None, min_priority: int | None):
+    pass
 
 
 async def gather_reviews_for_one_app(
-    appid: str, path: str | Path | None, workspace: Literal["local", "remote"] = "local"
-):
-    async with Writer(appid, path, workspace) as writer, ReviewsCrawler() as crawler:
-        async for page in crawler.fetch_app_reviews(str(appid)):
+    appid: str,
+    base_path: str | Path = BASE_PATH,
+    workspace: Literal["local", "remote"] = "local",
+    until_timestamp: int | None = None,
+) -> bool:
+    async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
+        async for page in crawler.fetch_app_reviews(appid, until_timestamp):
+            write_recent_entries(page)
             await writer.write_to_reviews_db(page)
+
+    write_checkpoint(appid)
+    return True
+
+
+def write_recent_entries(page):
+    pass
+
+
+def write_checkpoint(appid: str):
+    pass
+
+
+def read_checkpoint():
+    pass

@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Literal, Self
+from typing import Literal, Self
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -14,19 +14,15 @@ from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 
 
 class Writer:
-    _DEFAULT_DB_PATH: ClassVar[Path] = Path(__file__).resolve().parent / "apps"
-
     def __init__(
         self,
         appid_to_write: str,
-        db_path: str | Path | None = None,
+        base_path: str | Path,
         workspace: Literal["local", "remote"] = "local",
     ) -> None:
         self.appid_to_write = str(appid_to_write)
         self.workspace = workspace
-        self.reviews_db_path = (
-            Path(db_path) if db_path is not None else Path(self._DEFAULT_DB_PATH)
-        )
+        self.reviews_db_path = Path(base_path) / "db" / "apps"
         self._db_path: Path | None = None
         self.engine = self._get_engine(appid_to_write)
         self.session_factory = async_sessionmaker(

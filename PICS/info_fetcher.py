@@ -34,12 +34,9 @@ class InfoFetcher:
     STORE_JITTER: ClassVar[float] = 0.2
     STORE_TIMEOUT: ClassVar[int] = 20
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
-    DEFAULT_DB: ClassVar[Path] = (
-        Path(__file__).resolve().parent.parent / "db" / "info" / "steam_apps_info.db"
-    )
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else self.DEFAULT_DB
+    def __init__(self, base_path: str | Path) -> None:
+        self.db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
 
     @staticmethod
     def _log(msg: str) -> None:
@@ -344,7 +341,12 @@ def main(
         )
     )
 
-    parser.add_argument("--db", type=Path, default=None, help="SQLite database path.")
+    parser.add_argument(
+        "--base-path",
+        type=Path,
+        required=True,
+        help="Project base path containing the db directory.",
+    )
 
     parser.add_argument(
         "--scan-to",
@@ -382,7 +384,7 @@ def main(
     args = parser.parse_args(argv)
 
     try:
-        result = InfoFetcher(args.db).update(
+        result = InfoFetcher(args.base_path).update(
             scan_to=args.scan_to,
             scan_from=args.scan_from,
             release_from=args.release_from,
