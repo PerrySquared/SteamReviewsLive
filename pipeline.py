@@ -97,6 +97,8 @@ Remote mode (Hugging Face):
 from pathlib import Path
 from typing import Literal
 
+from sqlalchemy import select
+
 from crawler.crawler import ReviewsCrawler
 from db.info_models import App, InfoDatabase
 from db.writer import Writer
@@ -122,13 +124,9 @@ def get_filtered_appids_local(base_path: str | Path, min_priority: int | None):
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
 
     with InfoDatabase(info_db_path) as database, database.session() as session:
-        rows = (
-            session.query(App.appid)
-            .filter(App.priority >= min_priority)
-            .order_by(App.appid)
-            .all()
-        )
-        return [appid for (appid,) in rows]
+        rows = select(App.appid).where(App.priority >= min_priority).order_by(App.appid)
+
+        return session.scalars(rows).all()
 
 
 def get_filtered_appids_remote(base_path: str | Path, min_priority: int | None):
