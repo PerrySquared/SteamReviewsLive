@@ -65,7 +65,9 @@ class ReviewsCrawler:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
-    async def fetch_app_reviews(self, app_id: str) -> AsyncGenerator[list[dict], None]:
+    async def fetch_app_reviews(
+        self, app_id: str, until_timestamp: int | None = None
+    ) -> AsyncGenerator[list[dict], None]:
         if self.session is None or self.session.closed:
             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
 
@@ -112,6 +114,30 @@ class ReviewsCrawler:
                 self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
                 break
 
+            # unix timestamp, if an older/identical one was reached - filter
+            # the response list and break the while loop to avoid duplication.
+            # a few reviews could be lost on db seams (e.g. created on the same
+            # timestamp, but only one was incleded into an older api response
+            # as the fetch loop came to an end, resulting in others with the
+            # same timestamp being discarded now), deemed acceptable to avoid making
+            # fickle collision logic.
+            # None - fetch until app reviews are exhausted/error occurs
+            reached_until_date = False
+            if until_timestamp is not None:
+                filtered_reviews = []
+                for review in reviews_page:
+                    timestamp_created = review.get("timestamp_created")
+                    if (
+                        timestamp_created is not None
+                        and timestamp_created <= until_timestamp
+                    ):
+                        reached_until_date = True
+                        continue
+
+                    filtered_reviews.append(review)
+
+                reviews_page = filtered_reviews
+
             yield reviews_page
 
             pages += 1
@@ -132,6 +158,10 @@ class ReviewsCrawler:
                 fetch_lasted,
                 next_delay,
             )
+
+            if reached_until_date:
+                self._log.crawl_finished(app_id, "until_timestamp", pages, total_reviews)
+                break
 
             await asyncio.sleep(next_delay)
 
