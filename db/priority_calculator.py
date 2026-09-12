@@ -33,7 +33,7 @@ class PriorityCalculator:
             ):
                 self.newest_entry_timestamp = timestamp_created
 
-    def calculate_priority(self):
+    def calculate_priority(self) -> float | None:
         if (
             self.oldest_entry_timestamp
             and self.newest_entry_timestamp is not None
@@ -44,3 +44,6 @@ class PriorityCalculator:
             ) / self.total_reviews
         else:
             return None
+
+    def write_priority(self, priority_value: float | None):
+        pass
