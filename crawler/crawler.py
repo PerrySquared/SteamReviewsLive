@@ -14,14 +14,11 @@ import aiohttp
 
 from crawler.crawler_logger import CrawlerLogger
 
-REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
-
-# Give up after this many failed attempts on a single page.
-
 
 class ReviewsCrawler:
     """Fetch Steam reviews using a shared aiohttp session."""
 
+    REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
     MAX_ATTEMPTS: ClassVar[int] = 15
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
@@ -71,7 +68,7 @@ class ReviewsCrawler:
         if self.session is None or self.session.closed:
             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
 
-        full_endpoint = f"{REVIEWS_API_ENDPOINT}/{app_id}"
+        full_endpoint = f"{self.REVIEWS_API_ENDPOINT}/{app_id}"
         parameters = {**self.QUERY_PARAMETERS_BASE}
         delay_between_pages = 0.9
         seen_cursors: deque[str] = deque(maxlen=50)
@@ -89,8 +86,8 @@ class ReviewsCrawler:
         )
 
         while True:
-            cursor = parameters["cursor"]
-            self._log.page_fetch(app_id, cursor)
+            current_cursor = parameters["cursor"]
+            self._log.page_fetch(app_id, current_cursor)
 
             fetch_started = time.monotonic()
             reviews_page, new_cursor = await self._fetch_single_page(
@@ -101,17 +98,15 @@ class ReviewsCrawler:
             fetch_lasted = time.monotonic() - fetch_started
 
             # terminal conditions: never persist a page we can't continue from
-            if not reviews_page:
-                self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
-                break
-            if not new_cursor:
-                self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
-                break
-            if new_cursor == parameters["cursor"]:
-                self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
-                break
-            if new_cursor in seen_cursors:
-                self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
+            if self.check_terminal_conditions(
+                app_id=app_id,
+                pages=pages,
+                total_reviews=total_reviews,
+                reviews_page=reviews_page,
+                current_cursor=current_cursor,
+                new_cursor=new_cursor,
+                seen_cursors=seen_cursors,
+            ):
                 break
 
             # unix timestamp, if an older/identical one was reached - filter
@@ -143,7 +138,10 @@ class ReviewsCrawler:
             pages += 1
             total_reviews += len(reviews_page)
 
+            # to fetch next page the cursor from a response is needed in the next call
             parameters["cursor"] = new_cursor
+            # for pylance ony, terminal conditions prevent this ever firing
+            assert new_cursor is not None
             seen_cursors.append(new_cursor)
 
             # pre-compute the next inter-page delay so the same value is both logged and slept on
@@ -153,7 +151,7 @@ class ReviewsCrawler:
                 pages,
                 len(reviews_page),
                 total_reviews,
-                cursor,
+                current_cursor,
                 new_cursor,
                 fetch_lasted,
                 next_delay,
@@ -164,6 +162,31 @@ class ReviewsCrawler:
                 break
 
             await asyncio.sleep(next_delay)
+
+    def check_terminal_conditions(
+        self,
+        *,
+        app_id: str,
+        pages: int,
+        total_reviews: int,
+        reviews_page: list[dict] | None,
+        current_cursor: object | str | None,
+        new_cursor: str | None,
+        seen_cursors: deque[str],
+    ) -> bool:
+        if not reviews_page:
+            self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
+            return True
+        if not new_cursor:
+            self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
+            return True
+        if new_cursor == current_cursor:
+            self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
+            return True
+        if new_cursor in seen_cursors:
+            self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
+            return True
+        return False
 
     async def _fetch_single_page(
         self,
