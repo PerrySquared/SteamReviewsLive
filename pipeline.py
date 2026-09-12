@@ -1,7 +1,7 @@
 """Establishes the running order and logic for the reviews updater.
 
 Supports two modes:
-- local  : everything stays on disk (info.db, checkpoint.json, parquet fragments)
+- local  : everything stays on disk (info.db, checkpoint.json, db fragments)
 - remote : Hugging Face dataset is the source of truth (download → work → upload)
 
 General flow is the same; only storage actions differ.
@@ -16,10 +16,10 @@ General flow is the same; only storage actions differ.
     - min_priority: int
 
 2. Load current state
-    - local  : read ./data/info.db and ./data/checkpoint.json (create if missing)
+    - local  : read or create .db/info/steam_apps_info.db and ./checkpoints/checkpoint.json
     - remote : download info.db + checkpoint.json from Hugging Face
 
-3. Run apps info updater (PICS / info_fetcher)
+3. Run apps info updater (PICS / info_fetcher) [github actions]
     - Fetch latest apps + DLC
     - Upsert into info.db
     - For every newly seen appid:
@@ -38,15 +38,15 @@ General flow is the same; only storage actions differ.
         checkpoint.completed_appids
         - Order by appid ASC
 
-6. For each app in the queue (until time/app limit):
+6. For each app in the queue (until time/app limit): [to be implemented]
     a. Remove any abandoned temporary fragment for this app
-    b. Load recent entry frontier for the app from info.db
-    c. Crawl new reviews until a known frontier recommendationid is hit
+    b. Load recent entry frontier (timestamp) for the app from checkpoint
+    c. Crawl new reviews until a known frontier is hit
                 (or no more pages / safety limits)
     d. Pass the new reviews to writer.py (Writer class)
-                - Writer creates/appends the correct parquet fragment
-                    (local path: data/reviews/<appid>/<date>.parquet)
-    e. Update RecentEntry frontier in info.db
+                - Writer creates/appends the correct db fragment
+                    (local path: db/apps/<appid>/<date>.db)
+    e. Update frontier in checkpoint
     f. Recalculate and write new priority for this app only
                 (based on review frequency / volume just observed)
     g. Mark app as completed in checkpoint
@@ -65,12 +65,12 @@ General flow is the same; only storage actions differ.
 
 Local mode:
      - info.db and checkpoint.json are already on disk → nothing more to do
-     - parquet fragments are already written by Writer
+     - db fragments are already written by Writer
 
 Remote mode (Hugging Face):
      - Upload the final info.db
      - Upload the final checkpoint.json
-     - (Parquet fragments were uploaded by the writer immediately after each app,
+     - (db fragments were uploaded by the writer immediately after each app,
          or uploaded in a final batch - choose one strategy and stay consistent)
 
 # ---------------------------------------------------------------------------
@@ -79,7 +79,7 @@ Remote mode (Hugging Face):
 
         - Priority is updated one-by-one right after a successful app crawl.
             No separate recalculate-priorities job is required.
-        - writer.py owns all reviews-DB writing logic (parquet fragment naming,
+        - writer.py owns all reviews-DB writing logic (db fragment naming,
             schema, optional local cache, and in remote mode the HF upload of the fragment).
         - Checkpoint format:
             {
