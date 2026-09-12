@@ -30,19 +30,16 @@ General flow is the same; only storage actions differ.
    - Existing apps' priorities are recalculated
 
 4. Load checkpoint
-   - If checkpoint.min_priority != current min_priority → reset completed_appids
-   - If checkpoint.current_appid is set → that game will be restarted from scratch
-     (any partial fragment for it is discarded)
+    - If checkpoint.min_priority != current min_priority → reset completed_appids
 
 5. Build work queue
    - Select from info.db where priority >= min_priority
-   - Exclude appids already in checkpoint.completed_appids
+    - If continue_from_checkpoint is true, exclude appids already in
+      checkpoint.completed_appids
    - Order by priority DESC
-   - Put interrupted current_appid first (if still in queue)
 
 6. For each app in the queue (until time/app limit):
-   a. Write checkpoint with current_appid = this app
-      (local: save file / remote: upload checkpoint.json)
+    a. Remove any abandoned temporary fragment for this app
    b. Load recent entry frontier for the app from info.db
    c. Crawl new reviews until a known frontier recommendationid is hit
       (or no more pages / safety limits)
@@ -56,11 +53,11 @@ General flow is the same; only storage actions differ.
       (local: save / remote: upload checkpoint.json)
 
 7. If the job is about to hit time or max-apps limit:
-   - Leave current_appid set (so next run restarts that game cleanly)
-   - Exit
+    - Do not mark the interrupted app completed
+    - Exit; the next queue rebuild will retry it
 
 8. If the queue is fully drained:
-   - Reset completed_appids in checkpoint
+   - Reset completed_appids only when clear_run is requested for the next run
 
 # ---------------------------------------------------------------------------
 # Final storage actions
@@ -90,13 +87,14 @@ Remote mode (Hugging Face):
     "min_priority": int,
     "until_timestamp": int | null,
     "workspace": str,
-    "current_appid": int,
     "last_completed_appid": int | null,
     "completed_appids": [int, ...],
     "updated_at": "ISO-8601"
   }
 """
 
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -108,6 +106,7 @@ from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 
 BASE_PATH = Path(__file__).resolve().parent
+CHECKPOINT_FILENAME = "checkpoint.json"
 
 
 def get_filtered_appids(
@@ -141,20 +140,39 @@ async def iterate_over_apps(
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
+    clear_run: bool = False,
 ):
-    appid_list = get_filtered_appids(workspace, min_priority, base_path)
+    checkpoint = read_checkpoint(
+        base_path,
+        min_priority=min_priority,
+        until_timestamp=until_timestamp,
+        workspace=workspace,
+    )
+    if clear_run:
+        checkpoint["completed_appids"] = []
+        checkpoint["last_completed_appid"] = None
+        checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+        _persist_checkpoint(checkpoint, base_path)
 
-    if appid_list:
-        if continue_from_checkpoint:
-            checkpoint_app = read_checkpoint()
-            appid_list = appid_list[appid_list.index(checkpoint_app) :]
+    appid_list = get_filtered_appids(workspace, min_priority, base_path) or []
 
-        for appid in appid_list:
-            success = await gather_reviews_for_one_app(
-                appid, base_path, workspace, until_timestamp
+    if continue_from_checkpoint:
+        completed_appids = set(checkpoint["completed_appids"])
+        appid_list = [appid for appid in appid_list if appid not in completed_appids]
+
+    for appid in appid_list:
+        discard_abandoned_fragment(appid, base_path)
+        success = await gather_reviews_for_one_app(
+            appid, base_path, workspace, until_timestamp
+        )
+        if success:
+            write_checkpoint(
+                appid,
+                base_path,
+                min_priority=min_priority,
+                until_timestamp=until_timestamp,
+                workspace=workspace,
             )
-            if success:
-                write_checkpoint(appid)
 
 
 async def gather_reviews_for_one_app(
@@ -181,9 +199,119 @@ def write_recent_entries(page):
     pass
 
 
-def write_checkpoint(appid: int):
-    pass
+def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
+    fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
+    for fragment_path in fragment_directory.glob("*.db.tmp"):
+        fragment_path.unlink(missing_ok=True)
 
 
-def read_checkpoint():
-    pass
+def write_checkpoint(
+    appid: int,
+    base_path: str | Path = BASE_PATH,
+    *,
+    min_priority: int = 0,
+    until_timestamp: int | None = None,
+    workspace: Literal["local", "remote"] = "local",
+) -> dict:
+    """Persist an app after its crawl and review fragment succeed."""
+    checkpoint = read_checkpoint(
+        base_path,
+        min_priority=min_priority,
+        until_timestamp=until_timestamp,
+        workspace=workspace,
+    )
+    checkpoint["until_timestamp"] = until_timestamp
+    completed_appids = set(checkpoint["completed_appids"])
+    completed_appids.add(int(appid))
+    checkpoint["completed_appids"] = sorted(completed_appids)
+    checkpoint["last_completed_appid"] = int(appid)
+
+    checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+    _persist_checkpoint(checkpoint, base_path)
+
+    return checkpoint
+
+
+def read_checkpoint(
+    base_path: str | Path = BASE_PATH,
+    *,
+    min_priority: int | None = None,
+    until_timestamp: int | None = None,
+    workspace: Literal["local", "remote"] | None = None,
+) -> dict:
+    """Read a checkpoint, creating or normalizing it when necessary."""
+    checkpoint_path = _checkpoint_path(base_path)
+    if not checkpoint_path.exists():
+        checkpoint = _new_checkpoint(
+            base_path,
+            min_priority or 0,
+            until_timestamp,
+            workspace or "local",
+        )
+        _persist_checkpoint(checkpoint, base_path)
+
+        return checkpoint
+
+    try:
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid checkpoint file: {checkpoint_path}") from error
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"checkpoint must contain a JSON object: {checkpoint_path}")
+
+    checkpoint.setdefault("base_path", str(Path(base_path).resolve()))
+    checkpoint.setdefault("min_priority", 0)
+    checkpoint.setdefault("until_timestamp", None)
+    checkpoint.setdefault("workspace", "local")
+    checkpoint.setdefault("last_completed_appid", None)
+    checkpoint.setdefault("completed_appids", [])
+    checkpoint.setdefault("updated_at", datetime.now(UTC).isoformat())
+
+    if min_priority is not None and checkpoint["min_priority"] != min_priority:
+        checkpoint["min_priority"] = min_priority
+        checkpoint["completed_appids"] = []
+        checkpoint["last_completed_appid"] = None
+    if until_timestamp is not None:
+        checkpoint["until_timestamp"] = until_timestamp
+    if workspace is not None:
+        checkpoint["workspace"] = workspace
+
+    checkpoint["completed_appids"] = sorted(
+        {int(appid) for appid in checkpoint["completed_appids"]}
+    )
+    checkpoint.pop("current_appid", None)
+
+    return checkpoint
+
+
+def _checkpoint_path(base_path: str | Path) -> Path:
+    return Path(base_path) / "checkpoints" / CHECKPOINT_FILENAME
+
+
+def _new_checkpoint(
+    base_path: str | Path,
+    min_priority: int,
+    until_timestamp: int | None,
+    workspace: Literal["local", "remote"],
+) -> dict:
+    return {
+        "base_path": str(Path(base_path).resolve()),
+        "min_priority": min_priority,
+        "until_timestamp": until_timestamp,
+        "workspace": workspace,
+        "last_completed_appid": None,
+        "completed_appids": [],
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _persist_checkpoint(checkpoint: dict, base_path: str | Path) -> None:
+    checkpoint_path = _checkpoint_path(base_path)
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = checkpoint_path.with_suffix(".json.tmp")
+    temporary_path.write_text(
+        json.dumps(checkpoint, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(checkpoint_path)

@@ -24,6 +24,7 @@ class Writer:
         self.workspace = workspace
         self.reviews_db_path = Path(base_path) / "db" / "apps"
         self._db_path: Path | None = None
+        self._temporary_db_path: Path | None = None
         self.engine = self._get_engine(self.appid_to_write)
         self.session_factory = async_sessionmaker(
             bind=self.engine,
@@ -43,9 +44,13 @@ class Writer:
             await self.session.close()
         await self.engine.dispose()
 
-        # discard partial fragment on failure
-        if exc_type is not None and self._db_path is not None:
-            self._db_path.unlink(missing_ok=True)
+        if self._temporary_db_path is None:
+            return
+        if exc_type is not None:
+            self._temporary_db_path.unlink(missing_ok=True)
+        else:
+            assert self._db_path is not None
+            self._temporary_db_path.replace(self._db_path)
 
     @property  # QOL property for db path access
     def db_path(self) -> Path:
@@ -56,16 +61,18 @@ class Writer:
 
     def _get_engine(self, appid_to_write: str) -> AsyncEngine:
         fragment_time = datetime.now(UTC)
-        path = Path(
+        final_path = Path(
             self.reviews_db_path,
             appid_to_write,
             f"{fragment_time:%Y%m%dT%H%M%SZ}.db",
         )
+        temporary_path = final_path.with_suffix(".db.tmp")
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._db_path = path.resolve()  # keeping the db path
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db_path = final_path.resolve()
+        self._temporary_db_path = temporary_path.resolve()
 
-        url = f"sqlite+aiosqlite:///{self._db_path}"
+        url = f"sqlite+aiosqlite:///{self._temporary_db_path}"
 
         return create_async_engine(url)
 
