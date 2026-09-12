@@ -50,6 +50,8 @@ class Writer:
             self._temporary_db_path.unlink(missing_ok=True)
         else:
             assert self._db_path is not None
+            # replaces the suffix of the tmp file made by the engine to .db
+            # when a db fragment if fully complete
             self._temporary_db_path.replace(self._db_path)
 
     @property  # QOL property for db path access
