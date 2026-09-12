@@ -182,7 +182,7 @@ async def gather_reviews_for_one_app(
     workspace: Literal["local", "remote"],
     until_timestamp: int | None,
 ) -> bool:
-    priority_calculator = PriorityCalculator()
+    priority_calculator = PriorityCalculator(appid, base_path)
 
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):

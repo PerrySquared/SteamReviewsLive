@@ -1,8 +1,17 @@
 from collections.abc import Iterable
+from pathlib import Path
+
+from sqlalchemy import select
+
+from db.info_models import App, InfoDatabase
 
 
 class PriorityCalculator:
-    def __init__(self) -> None:
+    def __init__(self, appid: int, base_path: str | Path) -> None:
+        self.appid = appid
+        self.info_db_path: str | Path = (
+            Path(base_path) / "db" / "info" / "steam_apps_info.db"
+        )
         self.oldest_entry_timestamp: int | None = None
         self.newest_entry_timestamp: int | None = None
         self.total_reviews = 0
@@ -45,5 +54,12 @@ class PriorityCalculator:
         else:
             return None
 
-    def write_priority(self, priority_value: float | None):
-        pass
+    def write_priority(self, priority_value: float | None) -> None:
+        with InfoDatabase(self.info_db_path) as database, database.session() as session:
+            app = session.scalar(select(App).where(App.appid == self.appid))
+            if app is None:
+                raise LookupError(f"app {self.appid} not found")
+
+            app.priority = priority_value if priority_value is not None else None
+
+            session.commit()

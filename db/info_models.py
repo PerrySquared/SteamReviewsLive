@@ -11,6 +11,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     MetaData,
@@ -55,7 +56,7 @@ class App(Model):
         nullable=True,
         index=True,
     )
-    priority: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    priority: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
