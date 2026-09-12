@@ -86,8 +86,11 @@ Remote mode (Hugging Face):
   schema, optional local cache, and in remote mode the HF upload of the fragment).
 - Checkpoint format:
   {
+    "base_path": str,
     "min_priority": int,
-    "current_appid": int | null,
+    "until_timestamp": int | null,
+    "workspace": str,
+    "current_appid": int,
     "last_completed_appid": int | null,
     "completed_appids": [int, ...],
     "updated_at": "ISO-8601"
@@ -109,11 +112,9 @@ BASE_PATH = Path(__file__).resolve().parent
 
 def get_filtered_appids(
     workspace: Literal["local", "remote"],
-    min_priority: int | None,
-    base_path: str | Path = BASE_PATH,
+    min_priority: int,
+    base_path: str | Path,
 ):
-    if min_priority is None:
-        min_priority = 0
 
     if workspace == "local":
         return get_filtered_appids_local(base_path, min_priority)
@@ -134,15 +135,33 @@ def get_filtered_appids_remote(base_path: str | Path, min_priority: int):
     pass
 
 
-def iterate_over_apps(path: str | Path | None, min_priority: int | None):
-    pass
+async def iterate_over_apps(
+    base_path: str | Path = BASE_PATH,
+    min_priority: int = 0,
+    until_timestamp: int | None = None,
+    workspace: Literal["local", "remote"] = "local",
+    continue_from_checkpoint: bool = False,
+):
+    appid_list = get_filtered_appids(workspace, min_priority, base_path)
+
+    if appid_list:
+        if continue_from_checkpoint:
+            checkpoint_app = read_checkpoint()
+            appid_list = appid_list[appid_list.index(checkpoint_app) :]
+
+        for appid in appid_list:
+            success = await gather_reviews_for_one_app(
+                appid, base_path, workspace, until_timestamp
+            )
+            if success:
+                write_checkpoint(appid)
 
 
 async def gather_reviews_for_one_app(
-    appid: str,
-    base_path: str | Path = BASE_PATH,
-    workspace: Literal["local", "remote"] = "local",
-    until_timestamp: int | None = None,
+    appid: int,
+    base_path: str | Path,
+    workspace: Literal["local", "remote"],
+    until_timestamp: int | None,
 ) -> bool:
     priority_calculator = PriorityCalculator()
 
@@ -152,8 +171,9 @@ async def gather_reviews_for_one_app(
             write_recent_entries(page)
             await writer.write_to_reviews_db(page)
 
-    priority_calculator.calculate_priority()
-    write_checkpoint(appid)
+    priority_value = priority_calculator.calculate_priority()
+    priority_calculator.write_priority(priority_value)
+
     return True
 
 
@@ -161,7 +181,7 @@ def write_recent_entries(page):
     pass
 
 
-def write_checkpoint(appid: str):
+def write_checkpoint(appid: int):
     pass
 
 

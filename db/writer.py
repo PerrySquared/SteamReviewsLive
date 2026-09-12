@@ -16,7 +16,7 @@ from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 class Writer:
     def __init__(
         self,
-        appid_to_write: str,
+        appid_to_write: int,
         base_path: str | Path,
         workspace: Literal["local", "remote"] = "local",
     ) -> None:
@@ -24,7 +24,7 @@ class Writer:
         self.workspace = workspace
         self.reviews_db_path = Path(base_path) / "db" / "apps"
         self._db_path: Path | None = None
-        self.engine = self._get_engine(appid_to_write)
+        self.engine = self._get_engine(self.appid_to_write)
         self.session_factory = async_sessionmaker(
             bind=self.engine,
             expire_on_commit=False,

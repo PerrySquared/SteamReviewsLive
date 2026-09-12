@@ -63,7 +63,7 @@ class ReviewsCrawler:
         await self.close()
 
     async def fetch_app_reviews(
-        self, app_id: str, until_timestamp: int | None = None
+        self, app_id: int, until_timestamp: int | None = None
     ) -> AsyncGenerator[list[dict], None]:
         if self.session is None or self.session.closed:
             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
@@ -166,7 +166,7 @@ class ReviewsCrawler:
     def check_terminal_conditions(
         self,
         *,
-        app_id: str,
+        app_id: int,
         pages: int,
         total_reviews: int,
         reviews_page: list[dict] | None,
@@ -191,7 +191,7 @@ class ReviewsCrawler:
     async def _fetch_single_page(
         self,
         *,
-        app_id: str,
+        app_id: int,
         full_endpoint: str,
         parameters: dict,
     ) -> tuple[list[dict], str | None]:
@@ -296,7 +296,7 @@ async def _main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     async with ReviewsCrawler() as crawler:
-        crawler.fetch_app_reviews("1395520")
+        crawler.fetch_app_reviews(1395520)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ class CrawlerLogger:
         self._log = logging.getLogger(name)
         self._file_handler: logging.Handler | None = None
 
-    def setup_app_file(self, app_id: str, level: int = logging.DEBUG) -> Path:
+    def setup_app_file(self, app_id: int, level: int = logging.DEBUG) -> Path:
         """Write logger's output to logs/<app_id>.log"""
         logs_dir = Path(__file__).resolve().parent / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -55,7 +55,7 @@ class CrawlerLogger:
         self._log.debug("session closed")
 
     def crawl_started(
-        self, app_id: str, filter_: object, language: object, purchase_type: object
+        self, app_id: int, filter_: object, language: object, purchase_type: object
     ) -> None:
         self._log.info(
             "crawl start app_id=%s filter=%s language=%s purchase_type=%s",
@@ -65,12 +65,12 @@ class CrawlerLogger:
             purchase_type,
         )
 
-    def page_fetch(self, app_id: str, cursor: object) -> None:
+    def page_fetch(self, app_id: int, cursor: object) -> None:
         self._log.debug("fetch page app_id=%s cursor=%s", app_id, cursor)
 
     def page_saved(
         self,
-        app_id: str,
+        app_id: int,
         page: int,
         count: int,
         total: int,
@@ -92,7 +92,7 @@ class CrawlerLogger:
             next_delay,
         )
 
-    def crawl_finished(self, app_id: str, reason: str, pages: int, total: int) -> None:
+    def crawl_finished(self, app_id: int, reason: str, pages: int, total: int) -> None:
         self._log.info(
             "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
             app_id,
@@ -101,7 +101,7 @@ class CrawlerLogger:
             total,
         )
 
-    def crawl_aborted(self, app_id: str, reason: str, pages: int, total: int) -> None:
+    def crawl_aborted(self, app_id: int, reason: str, pages: int, total: int) -> None:
         self._log.warning(
             "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
             app_id,
@@ -113,7 +113,7 @@ class CrawlerLogger:
     # ----- retries / errors -----
 
     def http_retry(
-        self, app_id: str, cursor: object, attempt: int, status: int, wait: float
+        self, app_id: int, cursor: object, attempt: int, status: int, wait: float
     ) -> None:
         self._log.warning(
             "http retry app_id=%s cursor=%s attempt=%d status=%d sleep=%.1fs",
@@ -125,7 +125,7 @@ class CrawlerLogger:
         )
 
     def api_logical_failure(
-        self, app_id: str, cursor: object, attempt: int, success: object, wait: float
+        self, app_id: int, cursor: object, attempt: int, success: object, wait: float
     ) -> None:
         self._log.warning(
             "api logical failure app_id=%s cursor=%s attempt=%d success=%r sleep=%.1fs",
@@ -138,7 +138,7 @@ class CrawlerLogger:
 
     def request_error(
         self,
-        app_id: str,
+        app_id: int,
         cursor: object,
         attempt: int,
         exc: BaseException,
@@ -154,7 +154,7 @@ class CrawlerLogger:
             wait,
         )
 
-    def recovered(self, app_id: str, cursor: object, attempt: int) -> None:
+    def recovered(self, app_id: int, cursor: object, attempt: int) -> None:
         self._log.info(
             "request recovered app_id=%s cursor=%s after attempt=%d",
             app_id,
@@ -162,7 +162,7 @@ class CrawlerLogger:
             attempt,
         )
 
-    def page_giving_up(self, app_id: str, cursor: object, attempts: int) -> None:
+    def page_giving_up(self, app_id: int, cursor: object, attempts: int) -> None:
         self._log.error(
             "page giving up app_id=%s cursor=%s attempts=%d",
             app_id,
@@ -171,7 +171,7 @@ class CrawlerLogger:
         )
 
     def same_wait_abort(
-        self, app_id: str, cursor: object, wait: float, repetitions: int
+        self, app_id: int, cursor: object, wait: float, repetitions: int
     ) -> None:
         self._log.error(
             "abort app_id=%s cursor=%s reason=same_wait_repeated "
@@ -182,5 +182,5 @@ class CrawlerLogger:
             repetitions,
         )
 
-    def persist(self, app_id: str, count: int) -> None:
+    def persist(self, app_id: int, count: int) -> None:
         self._log.debug("persist app_id=%s reviews=%d (noop)", app_id, count)
