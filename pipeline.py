@@ -161,6 +161,7 @@ async def iterate_over_apps(
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
     clear_run: bool = False,
+    set_appid_list: list[int] | None = None,
 ):
     checkpoint = read_checkpoint(
         base_path,
@@ -175,7 +176,11 @@ async def iterate_over_apps(
 
         _persist_checkpoint(checkpoint, base_path)
 
-    appid_list = get_filtered_appids(workspace, min_priority, base_path) or []
+    # if no static appid list is provided, normal flow is used
+    if set_appid_list is None:
+        appid_list = get_filtered_appids(workspace, min_priority, base_path) or []
+    else:
+        appid_list = set_appid_list
 
     if continue_from_checkpoint:
         completed_appids = set(checkpoint["completed_appids"])
