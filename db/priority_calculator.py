@@ -17,8 +17,9 @@ class PriorityCalculator:
         self.total_reviews = 0
 
     def process_page(self, page: Iterable[object] | None) -> None:
-        if page is None:
-            return
+        # defensive: assert should never fire, since crawler takes care of
+        # not allowing empty / None pages
+        assert page is not None
 
         for review in page:
             if not isinstance(review, dict):
@@ -57,6 +58,7 @@ class PriorityCalculator:
     def write_priority(self, priority_value: float | None) -> None:
         with InfoDatabase(self.info_db_path) as database, database.session() as session:
             app = session.scalar(select(App).where(App.appid == self.appid))
+
             if app is None:
                 raise LookupError(f"app {self.appid} not found")
 
