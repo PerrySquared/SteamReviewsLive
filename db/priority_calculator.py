@@ -49,9 +49,9 @@ class PriorityCalculator:
             and self.newest_entry_timestamp is not None
             and self.total_reviews != 0
         ):
-            return (
-                self.oldest_entry_timestamp - self.newest_entry_timestamp
-            ) / self.total_reviews
+            return self.total_reviews / (
+                self.newest_entry_timestamp - self.oldest_entry_timestamp
+            )
         else:
             return None
 
