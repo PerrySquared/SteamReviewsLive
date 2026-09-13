@@ -38,19 +38,32 @@ General flow is the same; only storage actions differ.
         checkpoint.completed_appids
         - Order by appid ASC
 
-6. For each app in the queue (until timestamp limit, if set):
+6. For each app in the queue (until a global run cutoff, if set):
     a. Remove any abandoned temporary fragment for this app
-    b. Load recent entry frontier (timestamp) for the app from checkpoint
-    c. Crawl new reviews until a known frontier is hit (or no more pages / safety limits)
+    b. Determine the app-level dedupe frontier for this app:
+            the newest timestamp already present in that app's recent review cache,
+            if any
+    c. Crawl reviews until either:
+            - the global run cutoff timestamp is reached, or
+            - the app-level dedupe frontier is encountered, or
+            - no more pages / safety limits are reached
     d. Pass the new reviews to writer.py (Writer class)
         - Writer creates/appends the correct db fragment
                 (local path: db/apps/<appid>/<date>.db)
-    e. Update frontier in checkpoint
-    f. Recalculate and write new priority for this app only
+    e. Recalculate and write new priority for this app only
                 (based on review frequency / volume just observed)
-    g. Write selected column of a few reviews into the recent entries of info.db
+    f. Write selected columns of a few reviews into the recent entries cache for info.db
     g. Mark app as completed in checkpoint
                 (local: save / remote: upload checkpoint.json)
+
+    Notes on cutoffs:
+        - until_timestamp_global is a job-wide limit applied across all apps;
+          it's not a per-app resume cursor.
+        - The app-level frontier is a soft dedupe boundary derived from the newest
+          timestamp already seen for that app; it's used only to stop pagination
+          once older reviews would be duplicated.
+        - Because the API is cursor-based rather than timestamp-resumable, there is
+          no exact per-app resume marker in the checkpoint.
 
 7. If the job is about to hit time or max-apps limit: [to be implemented]
     - Do not mark the interrupted app completed
@@ -81,6 +94,12 @@ Remote mode (Hugging Face):
             No separate recalculate-priorities job is required.
         - writer.py owns all reviews-DB writing logic (db fragment naming,
             schema, optional local cache, and in remote mode the HF upload of the fragment).
+        - There are two different cutoff concepts in play:
+            1. until_timestamp_global: a run-wide cap for all apps in the current batch
+            2. app recent-entry frontier: newest timestamp already observed for one app,
+               which is used as a dedupe boundary during pagination
+        - The app frontier is not a full per-app checkpoint cursor; it is a heuristic
+            used to stop paginating when old reviews would begin repeating.
         - Checkpoint format:
             {
                 "base_path": str,
@@ -137,7 +156,8 @@ def get_filtered_appids_remote(base_path: str | Path, min_priority: int):
 async def iterate_over_apps(
     base_path: str | Path = BASE_PATH,
     min_priority: int = 0,
-    until_timestamp: int | None = None,
+    # cutoff timestamp for every app during iteration
+    until_timestamp_global: int | None = None,
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
     clear_run: bool = False,
@@ -145,7 +165,7 @@ async def iterate_over_apps(
     checkpoint = read_checkpoint(
         base_path,
         min_priority=min_priority,
-        until_timestamp=until_timestamp,
+        until_timestamp=until_timestamp_global,
         workspace=workspace,
     )
     if clear_run:
@@ -164,14 +184,14 @@ async def iterate_over_apps(
     for appid in appid_list:
         discard_abandoned_fragment(appid, base_path)
         success = await gather_reviews_for_one_app(
-            appid, base_path, workspace, until_timestamp
+            appid, base_path, workspace, until_timestamp_global
         )
         if success:
             write_checkpoint(
                 appid,
                 base_path,
                 min_priority=min_priority,
-                until_timestamp=until_timestamp,
+                until_timestamp=until_timestamp_global,
                 workspace=workspace,
             )
 
@@ -180,9 +200,14 @@ async def gather_reviews_for_one_app(
     appid: int,
     base_path: str | Path,
     workspace: Literal["local", "remote"],
-    until_timestamp: int | None,
+    until_timestamp_global: int | None,
 ) -> bool:
     recent_reviews = []
+    until_timestamp = (
+        until_timestamp_global
+        if until_timestamp_global
+        else get_recent_timestamp(base_path, appid)
+    )
     priority_calculator = PriorityCalculator(appid, base_path)
 
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
@@ -200,9 +225,27 @@ async def gather_reviews_for_one_app(
     return True
 
 
-def write_recent_entries(base_path, appid, page: list[dict]):
+def get_recent_timestamp(base_path: str | Path, appid: int):
+    """Get the most recent timestamp for an app (from info.db),
+    if the app was successfully processed before.
+    """
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
-    amount_of_stored_reviews = 5
+
+    with InfoDatabase(info_db_path) as database, database.session() as session:
+        timestamps = session.scalars(
+            select(RecentEntry.timestamp_created)
+            .where(RecentEntry.appid == appid)
+            .order_by(RecentEntry.timestamp_created.desc())
+        )
+
+        for timestamp in timestamps:
+            if timestamp:
+                return timestamp
+
+
+def write_recent_entries(base_path: str | Path, appid: int, page: list[dict]):
+    info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+    amount_of_stored_reviews = 5  # More than 1 for redundancy (e.g. a missing field)
 
     recent_reviews = sorted(
         page,
