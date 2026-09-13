@@ -20,7 +20,7 @@ General flow is the same; only storage actions differ.
     - remote : download info.db + checkpoint.json from Hugging Face
 
 3. Run apps info updater (PICS / info_fetcher) [github actions]
-    - Fetch latest apps + DLC
+    - Fetch latest apps + DLC / create them from scratch
     - Upsert into info.db
     - For every newly seen appid:
         if release_date is present and release_date <= today:
@@ -33,26 +33,26 @@ General flow is the same; only storage actions differ.
     - If checkpoint.min_priority != current min_priority → reset completed_appids
 
 5. Build work queue
-        - Select from info.db where priority >= min_priority
+    - Select from info.db where priority >= min_priority
     - If continue_from_checkpoint is true, exclude appids already in
         checkpoint.completed_appids
         - Order by appid ASC
 
-6. For each app in the queue (until time/app limit): [to be implemented]
+6. For each app in the queue (until timestamp limit, if set):
     a. Remove any abandoned temporary fragment for this app
     b. Load recent entry frontier (timestamp) for the app from checkpoint
-    c. Crawl new reviews until a known frontier is hit
-                (or no more pages / safety limits)
+    c. Crawl new reviews until a known frontier is hit (or no more pages / safety limits)
     d. Pass the new reviews to writer.py (Writer class)
-                - Writer creates/appends the correct db fragment
-                    (local path: db/apps/<appid>/<date>.db)
+        - Writer creates/appends the correct db fragment
+                (local path: db/apps/<appid>/<date>.db)
     e. Update frontier in checkpoint
     f. Recalculate and write new priority for this app only
                 (based on review frequency / volume just observed)
+    g. Write selected column of a few reviews into the recent entries of info.db
     g. Mark app as completed in checkpoint
                 (local: save / remote: upload checkpoint.json)
 
-7. If the job is about to hit time or max-apps limit:
+7. If the job is about to hit time or max-apps limit: [to be implemented]
     - Do not mark the interrupted app completed
     - Exit; the next queue rebuild will retry it
 
@@ -98,10 +98,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from crawler.crawler import ReviewsCrawler
-from db.info_models import App, InfoDatabase
+from db.info_models import App, InfoDatabase, RecentEntry
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 
@@ -182,22 +182,48 @@ async def gather_reviews_for_one_app(
     workspace: Literal["local", "remote"],
     until_timestamp: int | None,
 ) -> bool:
+    recent_reviews = []
     priority_calculator = PriorityCalculator(appid, base_path)
 
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
             priority_calculator.process_page(page)
-            write_recent_entries(page)
             await writer.write_to_reviews_db(page)
+            if not recent_reviews and page is not None:
+                recent_reviews = page
 
     priority_value = priority_calculator.calculate_priority()
     priority_calculator.write_priority(priority_value)
 
+    write_recent_entries(base_path, appid, recent_reviews)
+
     return True
 
 
-def write_recent_entries(page):
-    pass
+def write_recent_entries(base_path, appid, page: list[dict]):
+    info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+    amount_of_stored_reviews = 5
+
+    recent_reviews = sorted(
+        page,
+        key=lambda review: review.get("timestamp_created", 0),
+        reverse=True,
+    )[:amount_of_stored_reviews]
+
+    with InfoDatabase(info_db_path) as database, database.session() as session:
+        session.execute(delete(RecentEntry).where(RecentEntry.appid == appid))
+        session.add_all(
+            RecentEntry(
+                appid=appid,
+                recommendationid=str(review["recommendationid"]),
+                steamid=str(review["author"]["steamid"]),
+                timestamp_created=review["timestamp_created"],
+                timestamp_updated=review["timestamp_updated"],
+            )
+            for review in recent_reviews
+        )
+
+        session.commit()
 
 
 def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
