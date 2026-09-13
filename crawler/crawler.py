@@ -109,29 +109,9 @@ class ReviewsCrawler:
             ):
                 break
 
-            # unix timestamp, if an older/identical one was reached - filter
-            # the response list and break the while loop to avoid duplication.
-            # a few reviews could be lost on db seams (e.g. created on the same
-            # timestamp, but only one was incleded into an older api response
-            # as the fetch loop came to an end, resulting in others with the
-            # same timestamp being discarded now), deemed acceptable to avoid making
-            # fickle collision logic.
-            # None - fetch until app reviews are exhausted/error occurs
-            reached_until_date = False
-            if until_timestamp is not None:
-                filtered_reviews = []
-                for review in reviews_page:
-                    timestamp_created = review.get("timestamp_created")
-                    if (
-                        timestamp_created is not None
-                        and timestamp_created <= until_timestamp
-                    ):
-                        reached_until_date = True
-                        continue
-
-                    filtered_reviews.append(review)
-
-                reviews_page = filtered_reviews
+            reviews_page, reached_until_date = self.handle_timestamp_cutoff(
+                reviews_page, until_timestamp
+            )
 
             yield reviews_page
 
@@ -187,6 +167,34 @@ class ReviewsCrawler:
             self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
             return True
         return False
+
+    def handle_timestamp_cutoff(
+        self, reviews_page: list[dict], until_timestamp: int | None
+    ) -> tuple[list[dict], bool]:
+        # unix timestamp, if an older/identical one was reached - filter
+        # the response list and break the while loop to avoid duplication.
+        # a few reviews could be lost on db seams (e.g. created on the same
+        # timestamp, but only one was incleded into an older api response
+        # as the fetch loop came to an end, resulting in others with the
+        # same timestamp being discarded now), deemed acceptable to avoid making
+        # fickle collision logic.
+        # None - fetch until app reviews are exhausted/error occurs
+
+        if until_timestamp is None:
+            return reviews_page, False
+
+        filtered_reviews = []
+        reached_until_date = False
+
+        for review in reviews_page:
+            timestamp_created = review.get("timestamp_created")
+            if timestamp_created is not None and timestamp_created <= until_timestamp:
+                reached_until_date = True
+                continue
+
+            filtered_reviews.append(review)
+
+        return filtered_reviews, reached_until_date
 
     async def _fetch_single_page(
         self,
