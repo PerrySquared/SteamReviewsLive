@@ -120,7 +120,10 @@ Remote mode (Hugging Face):
             }
 """
 
+import argparse
+import asyncio
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -446,3 +449,103 @@ def _persist_checkpoint(checkpoint: dict, base_path: str | Path) -> None:
         encoding="utf-8",
     )
     temporary_path.replace(checkpoint_path)
+
+
+# ------------------------------------------------------------------------------
+#                                   CLI
+# ------------------------------------------------------------------------------
+
+
+def _parse_cli_min_priority(value: str) -> MinPriority:
+    """Argparse type: validate min_priority and keep ints as ints when plain."""
+    parse_min_priority(value)  # raises ValueError on bad input
+    if value in {"all", "unprioritized"} or value.endswith("+unprioritized"):
+        return value
+    return int(value)
+
+
+def _parse_appid_list(value: str) -> list[int]:
+    """Comma-separated AppIDs, e.g. '730,570,440'."""
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("appid list must not be empty")
+    try:
+        return [int(p) for p in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid appid list {value!r}: expected comma-separated integers"
+        ) from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Crawl Steam reviews into local (or remote) DB fragments.",
+    )
+    parser.add_argument(
+        "--base-path",
+        type=Path,
+        default=BASE_PATH,
+        help="Project base path containing the db/ and checkpoints/ directories.",
+    )
+    parser.add_argument(
+        "--workspace",
+        choices=("local", "remote"),
+        default="local",
+        help="Storage mode (default: local).",
+    )
+    parser.add_argument(
+        "--min-priority",
+        type=_parse_cli_min_priority,
+        default=0,
+        help=(
+            "Queue filter: integer threshold, 'all', 'unprioritized', "
+            "or '<int>+unprioritized' (default: 0)."
+        ),
+    )
+    parser.add_argument(
+        "--until-timestamp",
+        type=int,
+        default=None,
+        help="Global unix-timestamp cutoff applied to every app in this run.",
+    )
+    parser.add_argument(
+        "--continue-from-checkpoint",
+        dest="continue_from_checkpoint",
+        action="store_true",
+        help="Skip appids already listed in checkpoint.completed_appids.",
+    )
+    parser.add_argument(
+        "--clear-run",
+        action="store_true",
+        help="Reset completed_appids before building the queue.",
+    )
+    parser.add_argument(
+        "--appids",
+        type=_parse_appid_list,
+        default=None,
+        help="Fixed AppID list (comma-separated). Overrides min-priority filter.",
+    )
+
+    args = parser.parse_args(argv)
+
+    try:
+        asyncio.run(
+            iterate_over_apps(
+                base_path=args.base_path,
+                min_priority=args.min_priority,
+                until_timestamp_global=args.until_timestamp,
+                workspace=args.workspace,
+                continue_from_checkpoint=args.continue_from_checkpoint,
+                clear_run=args.clear_run,
+                set_appid_list=args.appids,
+            )
+        )
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
