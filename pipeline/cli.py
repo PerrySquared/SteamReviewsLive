@@ -7,8 +7,8 @@ import asyncio
 import sys
 from pathlib import Path
 
+from pipeline import BASE_PATH
 from pipeline.loop import iterate_over_apps
-from pipeline.paths import BASE_PATH
 from pipeline.queue import MinPriority, parse_min_priority
 
 
@@ -101,3 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,8 +12,8 @@ from crawler.crawler import ReviewsCrawler
 from db.info_models import InfoDatabase, RecentEntry
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
+from pipeline import BASE_PATH
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
-from pipeline.paths import BASE_PATH
 from pipeline.queue import MinPriority, get_filtered_appids
 
 AMOUNT_OF_STORED_REVIEWS = 5

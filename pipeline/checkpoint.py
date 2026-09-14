@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pipeline.paths import BASE_PATH, CHECKPOINT_FILENAME
+from pipeline import BASE_PATH, CHECKPOINT_FILENAME
 from pipeline.queue import MinPriority
 
 

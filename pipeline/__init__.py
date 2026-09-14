@@ -117,9 +117,13 @@ Remote mode (Hugging Face):
             }
 """
 
+from pathlib import Path
+
+BASE_PATH = Path(__file__).resolve().parent.parent
+CHECKPOINT_FILENAME = "checkpoint.json"
+
 from pipeline.checkpoint import read_checkpoint, write_checkpoint
 from pipeline.loop import gather_reviews_for_one_app, iterate_over_apps
-from pipeline.paths import BASE_PATH
 from pipeline.queue import (
     MinPriority,
     get_filtered_appids,
@@ -130,6 +134,7 @@ from pipeline.queue import (
 
 __all__ = [
     "BASE_PATH",
+    "CHECKPOINT_FILENAME",
     "MinPriority",
     "gather_reviews_for_one_app",
     "get_filtered_appids",
