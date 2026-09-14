@@ -13,10 +13,14 @@ General flow is the same; only storage actions differ.
 
 1. Start pipeline with two arguments:
     - mode: "local" | "remote"
-    - min_priority: int
+    - min_priority: MinPriority
+        int                  → priority >= N (NULLs excluded)
+        "all"                → every app
+        "unprioritized"      → priority IS NULL only
+        "<int>+unprioritized"→ priority IS NULL OR priority >= N
 
 2. Load current state
-    - local  : read or create .db/info/steam_apps_info.db and ./checkpoints/checkpoint.json
+    - local  : read or create db/info/steam_apps_info.db and checkpoints/checkpoint.json
     - remote : download info.db + checkpoint.json from Hugging Face
 
 3. Run apps info updater (PICS / info_fetcher) [github actions]
@@ -28,15 +32,18 @@ General flow is the same; only storage actions differ.
         else:
             set priority depending on the time until release date
     - Existing apps' priorities are recalculated
+    (seeding on insert is planned; until then use min_priority modes
+     that include NULLs for cold starts)
 
 4. Load checkpoint
-    - If checkpoint.min_priority != current min_priority → reset completed_appids
+    - If checkpoint.min_priority != current min_priority (canonical str)
+      → reset completed_appids
 
 5. Build work queue
-    - Select from info.db where priority >= min_priority
+    - Select from info.db according to min_priority mode (see above)
     - If continue_from_checkpoint is true, exclude appids already in
         checkpoint.completed_appids
-        - Order by appid ASC
+    - Order by appid ASC
 
 6. For each app in the queue (until a global run cutoff, if set):
     a. Remove any abandoned temporary fragment for this app
@@ -50,9 +57,10 @@ General flow is the same; only storage actions differ.
     d. Pass the new reviews to writer.py (Writer class)
         - Writer creates/appends the correct db fragment
                 (local path: db/apps/<appid>/<date>.db)
+        - If zero reviews were written, discard the empty fragment
     e. Recalculate and write new priority for this app only
-                (based on review frequency / volume just observed)
-    f. Write selected columns of a few reviews into the recent entries cache for info.db
+                (observed rate, or 0.0 when no usable interval)
+    f. If any reviews were written, refresh recent-entry cache for info.db
     g. Mark app as completed in checkpoint
                 (local: save / remote: upload checkpoint.json)
 
@@ -103,7 +111,7 @@ Remote mode (Hugging Face):
         - Checkpoint format:
             {
                 "base_path": str,
-                "min_priority": int,
+                "min_priority": str,   # canonical, e.g. "0", "all", "0+unprioritized"
                 "until_timestamp": int | null,
                 "workspace": str,
                 "last_completed_appid": int | null,
@@ -117,7 +125,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 
 from crawler.crawler import ReviewsCrawler
 from db.info_models import App, InfoDatabase, RecentEntry
@@ -127,35 +135,68 @@ from db.writer import Writer
 BASE_PATH = Path(__file__).resolve().parent
 CHECKPOINT_FILENAME = "checkpoint.json"
 
+# int | "all" | "unprioritized" | "<int>+unprioritized"
+MinPriority = int | str
+
+
+def parse_min_priority(value: MinPriority) -> tuple[str, int | None]:
+    """Return (mode, threshold). threshold is None when unused."""
+    if value == "all":
+        return "all", None
+    if value == "unprioritized":
+        return "unprioritized", None
+    if isinstance(value, int):
+        return "threshold", value
+    if isinstance(value, str) and value.endswith("+unprioritized"):
+        head = value[: -len("+unprioritized")]
+        return "threshold_or_null", int(head)
+    if isinstance(value, str):
+        # plain int as string (e.g. from CLI / JSON): "0", "50"
+        return "threshold", int(value)
+    raise ValueError(f"invalid min_priority: {value!r}")
+
 
 def get_filtered_appids(
     workspace: Literal["local", "remote"],
-    min_priority: int,
+    min_priority: MinPriority,
     base_path: str | Path,
 ):
-
     if workspace == "local":
         return get_filtered_appids_local(base_path, min_priority)
     if workspace == "remote":
         return get_filtered_appids_remote(base_path, min_priority)
 
 
-def get_filtered_appids_local(base_path: str | Path, min_priority: int):
+def _appids_query(min_priority: MinPriority):
+    mode, threshold = parse_min_priority(min_priority)
+    q = select(App.appid)
+    if mode == "all":
+        pass
+    elif mode == "unprioritized":
+        q = q.where(App.priority.is_(None))
+    elif mode == "threshold":
+        q = q.where(App.priority >= threshold)
+    elif mode == "threshold_or_null":
+        q = q.where(or_(App.priority.is_(None), App.priority >= threshold))
+    else:
+        raise ValueError(f"unknown min_priority mode: {mode!r}")
+
+    return q.order_by(App.appid)
+
+
+def get_filtered_appids_local(base_path: str | Path, min_priority: MinPriority):
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
-
     with InfoDatabase(info_db_path) as database, database.session() as session:
-        rows = select(App.appid).where(App.priority >= min_priority).order_by(App.appid)
-
-        return session.scalars(rows).all()
+        return session.scalars(_appids_query(min_priority)).all()
 
 
-def get_filtered_appids_remote(base_path: str | Path, min_priority: int):
+def get_filtered_appids_remote(base_path: str | Path, min_priority: MinPriority):
     pass
 
 
 async def iterate_over_apps(
     base_path: str | Path = BASE_PATH,
-    min_priority: int = 0,
+    min_priority: MinPriority = 0,
     # cutoff timestamp for every app during iteration
     until_timestamp_global: int | None = None,
     workspace: Literal["local", "remote"] = "local",
@@ -207,10 +248,10 @@ async def gather_reviews_for_one_app(
     workspace: Literal["local", "remote"],
     until_timestamp_global: int | None,
 ) -> bool:
-    recent_reviews = []
+    recent_reviews: list[dict] = []
     until_timestamp = (
         until_timestamp_global
-        if until_timestamp_global
+        if until_timestamp_global is not None
         else get_recent_timestamp(base_path, appid)
     )
     at_least_one_write = False
@@ -294,7 +335,7 @@ def write_checkpoint(
     appid: int,
     base_path: str | Path = BASE_PATH,
     *,
-    min_priority: int = 0,
+    min_priority: MinPriority = 0,
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] = "local",
 ) -> dict:
@@ -321,7 +362,7 @@ def write_checkpoint(
 def read_checkpoint(
     base_path: str | Path = BASE_PATH,
     *,
-    min_priority: int | None = None,
+    min_priority: MinPriority | None = None,
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] | None = None,
 ) -> dict:
@@ -330,7 +371,7 @@ def read_checkpoint(
     if not checkpoint_path.exists():
         checkpoint = _new_checkpoint(
             base_path,
-            min_priority or 0,
+            min_priority if min_priority is not None else 0,
             until_timestamp,
             workspace or "local",
         )
@@ -347,17 +388,18 @@ def read_checkpoint(
         raise TypeError(f"checkpoint must contain a JSON object: {checkpoint_path}")
 
     checkpoint.setdefault("base_path", str(Path(base_path).resolve()))
-    checkpoint.setdefault("min_priority", 0)
+    checkpoint.setdefault("min_priority", "0")
     checkpoint.setdefault("until_timestamp", None)
     checkpoint.setdefault("workspace", "local")
     checkpoint.setdefault("last_completed_appid", None)
     checkpoint.setdefault("completed_appids", [])
     checkpoint.setdefault("updated_at", datetime.now(UTC).isoformat())
 
-    if min_priority is not None and checkpoint["min_priority"] != min_priority:
-        checkpoint["min_priority"] = min_priority
-        checkpoint["completed_appids"] = []
-        checkpoint["last_completed_appid"] = None
+    if min_priority is not None:
+        if str(checkpoint["min_priority"]) != str(min_priority):
+            checkpoint["completed_appids"] = []
+            checkpoint["last_completed_appid"] = None
+        checkpoint["min_priority"] = str(min_priority)
 
     checkpoint["until_timestamp"] = until_timestamp
 
@@ -380,13 +422,13 @@ def _checkpoint_path(base_path: str | Path) -> Path:
 
 def _new_checkpoint(
     base_path: str | Path,
-    min_priority: int,
+    min_priority: MinPriority,
     until_timestamp: int | None,
     workspace: Literal["local", "remote"],
 ) -> dict:
     return {
         "base_path": str(Path(base_path).resolve()),
-        "min_priority": min_priority,
+        "min_priority": str(min_priority),
         "until_timestamp": until_timestamp,
         "workspace": workspace,
         "last_completed_appid": None,
