@@ -43,7 +43,7 @@ class PriorityCalculator:
             ):
                 self.newest_entry_timestamp = timestamp_created
 
-    def calculate_priority(self) -> float | None:
+    def calculate_priority(self) -> float:
         if (
             self.oldest_entry_timestamp
             and self.newest_entry_timestamp is not None

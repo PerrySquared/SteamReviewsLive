@@ -17,7 +17,7 @@ General flow is the same; only storage actions differ.
         int                  → priority >= N (NULLs excluded)
         "all"                → every app
         "unprioritized"      → priority IS NULL only
-        "<int>+unprioritized"→ priority IS NULL OR priority >= N
+        "<float>+unprioritized"→ priority IS NULL OR priority >= N
 
 2. Load current state
     - local  : read or create db/info/steam_apps_info.db and checkpoints/checkpoint.json
@@ -138,24 +138,24 @@ from db.writer import Writer
 BASE_PATH = Path(__file__).resolve().parent
 CHECKPOINT_FILENAME = "checkpoint.json"
 
-# int | "all" | "unprioritized" | "<int>+unprioritized"
-MinPriority = int | str
+# int | "all" | "unprioritized" | "<float>+unprioritized"
+MinPriority = float | str
 
 
-def parse_min_priority(value: MinPriority) -> tuple[str, int | None]:
+def parse_min_priority(value: MinPriority) -> tuple[str, float | None]:
     """Return (mode, threshold). threshold is None when unused."""
     if value == "all":
         return "all", None
     if value == "unprioritized":
         return "unprioritized", None
-    if isinstance(value, int):
+    if isinstance(value, float):
         return "threshold", value
     if isinstance(value, str) and value.endswith("+unprioritized"):
         head = value[: -len("+unprioritized")]
-        return "threshold_or_null", int(head)
+        return "threshold_or_null", float(head)
     if isinstance(value, str):
         # plain int as string (e.g. from CLI / JSON): "0", "50"
-        return "threshold", int(value)
+        return "threshold", float(value)
     raise ValueError(f"invalid min_priority: {value!r}")
 
 
