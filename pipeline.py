@@ -213,19 +213,29 @@ async def gather_reviews_for_one_app(
         if until_timestamp_global
         else get_recent_timestamp(base_path, appid)
     )
+    at_least_one_write = False
     priority_calculator = PriorityCalculator(appid, base_path)
 
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
+            if not page:
+                continue
+
             priority_calculator.process_page(page)
             await writer.write_to_reviews_db(page)
-            if not recent_reviews and page is not None:
+            at_least_one_write = True
+            if not recent_reviews:
                 recent_reviews = page
+
+    # discard the empty fragment that Writer just finalized
+    if not at_least_one_write and writer.db_path.exists():
+        writer.db_path.unlink(missing_ok=True)
 
     priority_value = priority_calculator.calculate_priority()
     priority_calculator.write_priority(priority_value)
 
-    write_recent_entries(base_path, appid, recent_reviews)
+    if at_least_one_write:
+        write_recent_entries(base_path, appid, recent_reviews)
 
     return True
 

@@ -53,7 +53,7 @@ class PriorityCalculator:
                 self.newest_entry_timestamp - self.oldest_entry_timestamp
             )
         else:
-            return None
+            return 0.0
 
     def write_priority(self, priority_value: float | None) -> None:
         with InfoDatabase(self.info_db_path) as database, database.session() as session:
