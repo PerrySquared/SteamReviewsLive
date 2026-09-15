@@ -81,11 +81,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Fixed AppID list (comma-separated). Overrides min-priority filter.",
     )
+    parser.add_argument(
+        "--max-minutes",
+        type=int,
+        dest="max_minutes",
+        default=350,
+        help="Set runtime limits.",
+    )
 
     args = parser.parse_args(argv)
 
     try:
-        asyncio.run(
+        status = asyncio.run(
             iterate_over_apps(
                 base_path=args.base_path,
                 min_priority=args.min_priority,
@@ -94,11 +101,14 @@ def main(argv: list[str] | None = None) -> int:
                 continue_from_checkpoint=args.continue_from_checkpoint,
                 clear_run=args.clear_run,
                 set_appid_list=args.appids,
+                max_minutes=args.max_minutes,
             )
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 1
+    if status == "runtime_budget_exceeded":
+        return 2
 
     return 0
 

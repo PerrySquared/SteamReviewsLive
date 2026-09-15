@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +19,10 @@ from pipeline.queue import MinPriority, get_filtered_appids
 AMOUNT_OF_STORED_REVIEWS = 5
 
 
+class RunBudgetExceeded(Exception):
+    pass
+
+
 async def iterate_over_apps(
     base_path: str | Path = BASE_PATH,
     min_priority: MinPriority = 0,
@@ -27,7 +31,9 @@ async def iterate_over_apps(
     continue_from_checkpoint: bool = False,
     clear_run: bool = False,
     set_appid_list: list[int] | None = None,
-):
+    max_minutes: int | None = None,
+) -> str:
+    start_time = datetime.now(UTC)
     checkpoint = read_checkpoint(
         base_path,
         min_priority=min_priority,
@@ -49,19 +55,35 @@ async def iterate_over_apps(
         completed_appids = set(checkpoint["completed_appids"])
         appid_list = [appid for appid in appid_list if appid not in completed_appids]
 
+    budget_hit = False
     for appid in appid_list:
-        discard_abandoned_fragment(appid, base_path)
-        success = await gather_reviews_for_one_app(
-            appid, base_path, workspace, until_timestamp_global
-        )
-        if success:
-            write_checkpoint(
+        try:
+            handle_run_time_limits(start_time, max_minutes, appid, base_path)
+
+            discard_abandoned_fragment(appid, base_path)
+
+            success = await gather_reviews_for_one_app(
                 appid,
                 base_path,
-                min_priority=min_priority,
-                until_timestamp=until_timestamp_global,
-                workspace=workspace,
+                workspace,
+                until_timestamp_global,
+                start_time,
+                max_minutes,
             )
+            if success:
+                write_checkpoint(
+                    appid,
+                    base_path,
+                    min_priority=min_priority,
+                    until_timestamp=until_timestamp_global,
+                    workspace=workspace,
+                )
+
+        except RunBudgetExceeded:
+            budget_hit = True
+            break
+
+    return "runtime_budget_exceeded" if budget_hit else "drained"
 
 
 async def gather_reviews_for_one_app(
@@ -69,6 +91,8 @@ async def gather_reviews_for_one_app(
     base_path: str | Path,
     workspace: Literal["local", "remote"],
     until_timestamp_global: int | None,
+    start_time: datetime,
+    max_minutes: int | None,
 ) -> bool:
     recent_reviews: list[dict] = []
     until_timestamp = (
@@ -81,6 +105,8 @@ async def gather_reviews_for_one_app(
 
     async with Writer(appid, base_path, workspace) as writer, ReviewsCrawler() as crawler:
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
+            handle_run_time_limits(start_time, max_minutes, appid, base_path)
+
             if not page:
                 continue
 
@@ -145,3 +171,16 @@ def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
     fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
     for fragment_path in fragment_directory.glob("*.db.tmp"):
         fragment_path.unlink(missing_ok=True)
+
+
+def handle_run_time_limits(
+    start_time: datetime, max_minutes: int | None, appid: int, base_path: str | Path
+):
+    if max_minutes is None:
+        return
+
+    time_elapsed = datetime.now(UTC) - start_time
+    if time_elapsed > timedelta(minutes=max_minutes):
+        print(f"appid={appid}. Scheduled restart. Exiting...")
+        discard_abandoned_fragment(appid, base_path)
+        raise RunBudgetExceeded()
