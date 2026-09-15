@@ -155,6 +155,12 @@ class ReviewsCrawler:
         seen_cursors: deque[str],
     ) -> bool:
         if not reviews_page:
+            if (
+                new_cursor
+                and new_cursor != current_cursor
+                and new_cursor not in seen_cursors
+            ):
+                return False
             self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
             return True
         if not new_cursor:
