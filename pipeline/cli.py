@@ -86,7 +86,16 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         dest="max_minutes",
         default=350,
-        help="Set runtime limits.",
+        help="Stop between apps after this many minutes (default: 350).",
+    )
+    parser.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help=(
+            "HF dataset repo for --workspace remote "
+            "(e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
+        ),
     )
 
     args = parser.parse_args(argv)
@@ -102,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
                 clear_run=args.clear_run,
                 set_appid_list=args.appids,
                 max_minutes=args.max_minutes,
+                hf_repo=args.hf_repo,
             )
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
