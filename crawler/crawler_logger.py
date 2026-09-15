@@ -15,7 +15,12 @@ class CrawlerLogger:
         self._file_handler: logging.Handler | None = None
 
     def setup_app_file(self, app_id: int, level: int = logging.DEBUG) -> Path:
-        """Write logger's output to logs/<app_id>.log"""
+        """Write logger's output to logs/<app_id>.log.
+
+        Truncated when this app's crawl starts so the file holds only the
+        latest run. Unprocessed apps keep their previous log until they
+        are crawled again (e.g. yearly tier keeps logs for up to a year).
+        """
         logs_dir = Path(__file__).resolve().parent / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"{app_id}.log"
@@ -25,6 +30,9 @@ class CrawlerLogger:
             self._log.removeHandler(self._file_handler)
             self._file_handler.close()
             self._file_handler = None
+
+        # Start a clean file for this crawl attempt.
+        log_path.write_text("", encoding="utf-8")
 
         handler = RotatingFileHandler(
             log_path,
