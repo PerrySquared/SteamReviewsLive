@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Self
+from typing import Self
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -14,14 +14,14 @@ from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 
 
 class Writer:
+    """Write review pages into a dated SQLite fragment under db/apps/<appid>/."""
+
     def __init__(
         self,
         appid_to_write: int,
         base_path: str | Path,
-        workspace: Literal["local", "remote"] = "local",
     ) -> None:
         self.appid_to_write = str(appid_to_write)
-        self.workspace = workspace
         self.reviews_db_path = Path(base_path) / "db" / "apps"
         self._db_path: Path | None = None
         self._temporary_db_path: Path | None = None
@@ -51,7 +51,7 @@ class Writer:
         else:
             assert self._db_path is not None
             # replaces the suffix of the tmp file made by the engine to .db
-            # when a db fragment if fully complete
+            # when a db fragment is fully complete
             self._temporary_db_path.replace(self._db_path)
 
     @property  # QOL property for db path access
@@ -81,14 +81,6 @@ class Writer:
     async def write_to_reviews_db(self, reviews_page: dict | list[dict]) -> None:
         if self.session is None:
             raise RuntimeError("writer not open; use 'async with Writer(...)'")
-
-        if self.workspace == "local":
-            await self._write_to_reviews_db_local(reviews_page)
-        elif self.workspace == "remote":
-            await self._write_to_reviews_db_remote(reviews_page)
-
-    async def _write_to_reviews_db_local(self, reviews_page: dict | list[dict]) -> None:
-        assert self.session is not None
 
         reviews = (
             reviews_page.get("reviews", [])
@@ -209,8 +201,5 @@ class Writer:
                     for reaction_values in reaction_data
                 ],
             )
+
             await self.session.merge(review)
-
-    async def _write_to_reviews_db_remote(self, reviews_page: dict | list[dict]) -> None:
-
-        pass
