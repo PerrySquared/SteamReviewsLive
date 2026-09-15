@@ -70,7 +70,7 @@ class ReviewsCrawler:
 
         full_endpoint = f"{self.REVIEWS_API_ENDPOINT}/{app_id}"
         parameters = {**self.QUERY_PARAMETERS_BASE}
-        delay_between_pages = 0.9
+        delay_between_pages = 1.0
         seen_cursors: deque[str] = deque(maxlen=50)
         pages = 0
         total_reviews = 0
