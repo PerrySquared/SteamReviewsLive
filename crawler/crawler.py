@@ -20,6 +20,7 @@ class ReviewsCrawler:
 
     REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
     MAX_ATTEMPTS: ClassVar[int] = 15
+    DELAY_BETWEEN_PAGES: ClassVar[float] = 0.5
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
@@ -70,7 +71,6 @@ class ReviewsCrawler:
 
         full_endpoint = f"{self.REVIEWS_API_ENDPOINT}/{app_id}"
         parameters = {**self.QUERY_PARAMETERS_BASE}
-        delay_between_pages = 1.0
         seen_cursors: deque[str] = deque(maxlen=50)
         pages = 0
         total_reviews = 0
@@ -115,7 +115,7 @@ class ReviewsCrawler:
 
             # Start the throttle interval before yielding so page processing
             # does not add another full delay before the next request.
-            next_delay = delay_between_pages + random.uniform(0, 0.2)
+            next_delay = self.DELAY_BETWEEN_PAGES + random.uniform(0, 0.1)
 
             yielded_at = time.monotonic()
             yield reviews_page
@@ -291,7 +291,7 @@ class ReviewsCrawler:
                     wait = base_delay
 
                 # even if retry-after time is lower than 5, add 5s just in case
-                return wait + 5 + random.uniform(0, 0.2)
+                return wait + 5 + random.uniform(0, 0.1)
 
             if 500 <= result.status < 600:
                 return min(
