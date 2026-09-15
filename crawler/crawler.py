@@ -113,7 +113,13 @@ class ReviewsCrawler:
                 reviews_page, until_timestamp
             )
 
+            # Start the throttle interval before yielding so page processing
+            # does not add another full delay before the next request.
+            next_delay = delay_between_pages + random.uniform(0, 0.2)
+
+            yielded_at = time.monotonic()
             yield reviews_page
+            processing_lasted = time.monotonic() - yielded_at
 
             pages += 1
             total_reviews += len(reviews_page)
@@ -124,8 +130,8 @@ class ReviewsCrawler:
             assert new_cursor is not None
             seen_cursors.append(new_cursor)
 
-            # pre-compute the next inter-page delay so the same value is both logged and slept on
-            next_delay = delay_between_pages + random.uniform(0, 0.2)
+            remaining_delay = max(0.0, next_delay - processing_lasted)
+
             self._log.page_saved(
                 app_id,
                 pages,
@@ -135,13 +141,15 @@ class ReviewsCrawler:
                 new_cursor,
                 fetch_lasted,
                 next_delay,
+                processing_lasted,
+                remaining_delay,
             )
 
             if reached_until_date:
                 self._log.crawl_finished(app_id, "until_timestamp", pages, total_reviews)
                 break
 
-            await asyncio.sleep(next_delay)
+            await asyncio.sleep(remaining_delay)
 
     def check_terminal_conditions(
         self,

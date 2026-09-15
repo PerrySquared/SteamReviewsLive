@@ -86,10 +86,12 @@ class CrawlerLogger:
         new_cursor: object,
         fetch_lasted: float,
         next_delay: float,
+        processing_lasted: float,
+        remaining_delay: float,
     ) -> None:
         self._log.info(
             "page saved app_id=%s page=%d count=%d total=%d \n"
-            "cursor=%s -> %s fetch=%.2fs delay=%.2fs \n",
+            "cursor=%s -> %s fetch=%.2fs process=%.2fs delay=%.2fs sleep=%.2fs \n",
             app_id,
             page,
             count,
@@ -97,7 +99,9 @@ class CrawlerLogger:
             cursor,
             new_cursor,
             fetch_lasted,
+            processing_lasted,
             next_delay,
+            remaining_delay,
         )
 
     def crawl_finished(self, app_id: int, reason: str, pages: int, total: int) -> None:
