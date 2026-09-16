@@ -158,6 +158,7 @@ async def gather_reviews_for_one_app(
 
             at_least_one_write = True
 
+            # capture the first fetched page (cursor="*") for a future reference
             if not recent_reviews:
                 recent_reviews = page
 
