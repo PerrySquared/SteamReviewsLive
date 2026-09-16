@@ -19,7 +19,9 @@ from pipeline.hf_store import HfStore
 from pipeline.queue import MinPriority, get_filtered_appids
 
 AMOUNT_OF_STORED_REVIEWS = 5
-TRUSTED_FINISH_REASONS = frozenset({"exhausted", "frontier_reached"})
+TRUSTED_FINISH_REASONS = frozenset(
+    {"exhausted_page", "exhausted_cursor", "frontier_reached"}
+)
 # abs(counted - expected) > max(FLOOR, REL * expected) -> notable discrepancy
 RUN_COUNT_MARGIN_FLOOR = 10
 RUN_COUNT_MARGIN_REL = 0.001

@@ -24,7 +24,7 @@ class ReviewsCrawler:
     BASE_DELAY: ClassVar[float] = 10.0
     MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
-    USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
+    USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.2"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
         "json": 1,
         "filter": "recent",  # recent | updated | all
@@ -195,11 +195,11 @@ class ReviewsCrawler:
                 and new_cursor not in seen_cursors
             ):
                 return False
-            self.finish_reason = "exhausted"
+            self.finish_reason = "exhausted_page"
             self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
             return True
         if not new_cursor:
-            self.finish_reason = "exhausted"
+            self.finish_reason = "exhausted_cursor"
             self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
             return True
         if new_cursor == current_cursor:
