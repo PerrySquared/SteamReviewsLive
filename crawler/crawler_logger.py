@@ -10,9 +10,19 @@ from pathlib import Path
 class CrawlerLogger:
     """Thin wrapper so call sites stay short and consistent."""
 
-    def __init__(self, name: str = "SRDB") -> None:
+    def __init__(
+        self,
+        name: str = "SRLive",
+        *,
+        max_lines: int | None = None,
+    ) -> None:
         self._log = logging.getLogger(name)
         self._file_handler: logging.Handler | None = None
+        self._log_path: Path | None = None
+        # Keep 100 first lines for the run start information
+        self.first_lines = 100
+        # If set, keep only the last N lines after each crawl
+        self.max_lines = max_lines
 
     def setup_app_file(self, app_id: int, level: int = logging.DEBUG) -> Path:
         """Write logger's output to logs/<app_id>.log.
@@ -52,7 +62,39 @@ class CrawlerLogger:
         self._log.addHandler(handler)
         self._log.setLevel(logging.DEBUG)  # logger allows DEBUG; handlers filter
         self._file_handler = handler
+        self._log_path = log_path
         return log_path
+
+    def trim_log_file(self) -> None:
+        """Keep the first 100 and last ``max_lines`` lines of the active log."""
+        if self.max_lines is None or self.max_lines <= 0 or self._log_path is None:
+            return
+
+        path = self._log_path
+        if not path.is_file():
+            return
+
+        # Flush handlers so the file is complete before we rewrite it.
+        if self._file_handler is not None:
+            self._file_handler.flush()
+
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+
+        lines = text.splitlines(keepends=True)
+        if len(lines) <= self.first_lines + self.max_lines:
+            return
+
+        separator = "\n\n--- omitted lines ---\n\n\n"
+
+        path.write_text(
+            "".join(lines[: self.first_lines])
+            + separator
+            + "".join(lines[-self.max_lines :]),
+            encoding="utf-8",
+        )
 
     # ----- lifecycle / progress -----
 

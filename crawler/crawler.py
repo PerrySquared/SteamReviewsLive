@@ -41,10 +41,11 @@ class ReviewsCrawler:
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
         logger: CrawlerLogger | None = None,
+        log_max_lines: int | None = None,
     ) -> None:
         self._merged_headers = {"User-Agent": self.USER_AGENT, **(headers or {})}
         self._timeout = timeout or self.TIMEOUT
-        self._log = logger or CrawlerLogger()
+        self._log = logger or CrawlerLogger(max_lines=log_max_lines)
         self.session: aiohttp.ClientSession | None = None
 
     async def close(self) -> None:
@@ -150,6 +151,8 @@ class ReviewsCrawler:
                 break
 
             await asyncio.sleep(remaining_delay)
+
+        self._log.trim_log_file()
 
     def check_terminal_conditions(
         self,

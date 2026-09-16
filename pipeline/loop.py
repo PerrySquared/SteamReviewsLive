@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
 
 from crawler.crawler import ReviewsCrawler
 from db.info_models import InfoDatabase, RecentEntry
@@ -31,12 +32,24 @@ async def iterate_over_apps(
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
     clear_run: bool = False,
+    clear_recent_entries: bool = False,
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
+    log_max_lines: int | None = None,
 ) -> str:
     start_time = datetime.now(UTC)
     store: HfStore | None = None
+
+    if clear_recent_entries:
+        cleared = clear_recent_entries_for_apps(
+            base_path,
+            appids=set_appid_list,
+        )
+        print(
+            f"Warning: cleared recent_entries for {cleared} app(s). ",
+            flush=True,
+        )
 
     if workspace == "remote":
         if not hf_repo:
@@ -82,6 +95,7 @@ async def iterate_over_apps(
                 until_timestamp_global,
                 start_time,
                 max_minutes,
+                log_max_lines=log_max_lines,
             )
             if success:
                 write_checkpoint(
@@ -108,6 +122,7 @@ async def gather_reviews_for_one_app(
     until_timestamp_global: int | None,
     start_time: datetime,
     max_minutes: int | None,
+    log_max_lines: int | None = None,
 ) -> tuple[bool, Path | None]:
     recent_reviews: list[dict] = []
     until_timestamp = (
@@ -119,7 +134,10 @@ async def gather_reviews_for_one_app(
     priority_calculator = PriorityCalculator(appid, base_path)
     fragment_path: Path | None = None
 
-    async with Writer(appid, base_path) as writer, ReviewsCrawler() as crawler:
+    async with (
+        Writer(appid, base_path) as writer,
+        ReviewsCrawler(log_max_lines=log_max_lines) as crawler,
+    ):
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
 
@@ -217,6 +235,28 @@ def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
     fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
     for fragment_path in fragment_directory.glob("*.db.tmp"):
         fragment_path.unlink(missing_ok=True)
+
+
+def clear_recent_entries_for_apps(
+    base_path: str | Path,
+    appids: list[int] | None = None,
+) -> int:
+    """Delete recent_entries rows. If appids is None, clear all apps.
+
+    Returns the number of rows deleted.
+    """
+    info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+
+    with InfoDatabase(info_db_path) as database, database.session() as session:
+        if appids is None:
+            result = session.execute(delete(RecentEntry))
+        else:
+            result = session.execute(
+                delete(RecentEntry).where(RecentEntry.appid.in_(appids))
+            )
+        session.commit()
+
+        return int(cast(CursorResult[Any], result).rowcount or 0)
 
 
 def handle_runtime_limits(

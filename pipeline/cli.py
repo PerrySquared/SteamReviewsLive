@@ -97,6 +97,26 @@ def main(argv: list[str] | None = None) -> int:
             "(e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
         ),
     )
+    parser.add_argument(
+        "--clear-recent-entries",
+        default=False,
+        action="store_true",
+        help=(
+            "WARNING: delete recent_entries frontiers before the run. "
+            "Without --until-timestamp this forces a full reviews fetch from the "
+            "API head for affected apps (still limited by filter=recent). "
+            "With --appids, only those apps are cleared; otherwise all apps."
+        ),
+    )
+    parser.add_argument(
+        "--log-max-lines",
+        type=int,
+        default=None,
+        help=(
+            "After each app crawl, keep the first 100 and last N lines of "
+            "crawler/logs/<appid>.log (default: keep full run log)."
+        ),
+    )
 
     args = parser.parse_args(argv)
 
@@ -109,9 +129,11 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace,
                 continue_from_checkpoint=args.continue_from_checkpoint,
                 clear_run=args.clear_run,
+                clear_recent_entries=args.clear_recent_entries,
                 set_appid_list=args.appids,
                 max_minutes=args.max_minutes,
                 hf_repo=args.hf_repo,
+                log_max_lines=args.log_max_lines,
             )
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
