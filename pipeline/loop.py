@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.engine import CursorResult
 
 from crawler.crawler import ReviewsCrawler
-from db.info_models import InfoDatabase, RecentEntry
+from db.info_models import InfoDatabase, RecentEntry, RunData
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
@@ -19,6 +19,10 @@ from pipeline.hf_store import HfStore
 from pipeline.queue import MinPriority, get_filtered_appids
 
 AMOUNT_OF_STORED_REVIEWS = 5
+TRUSTED_FINISH_REASONS = frozenset({"exhausted", "frontier_reached"})
+# abs(counted - expected) > max(FLOOR, REL * expected) -> notable discrepancy
+RUN_COUNT_MARGIN_FLOOR = 10
+RUN_COUNT_MARGIN_REL = 0.001
 
 
 class RunBudgetExceeded(Exception):
@@ -133,6 +137,9 @@ async def gather_reviews_for_one_app(
     at_least_one_write = False
     priority_calculator = PriorityCalculator(appid, base_path)
     fragment_path: Path | None = None
+    counted_this_run = 0
+    steam_total_this_run: int | None = None
+    finish_reason: str | None = None
 
     async with (
         Writer(appid, base_path) as writer,
@@ -152,6 +159,10 @@ async def gather_reviews_for_one_app(
             if not recent_reviews:
                 recent_reviews = page
 
+        counted_this_run = crawler.reviews_counted
+        steam_total_this_run = crawler.steam_reviews_total
+        finish_reason = crawler.finish_reason
+
     if not at_least_one_write and writer.db_path.exists():
         writer.db_path.unlink(missing_ok=True)
     elif at_least_one_write:
@@ -160,10 +171,22 @@ async def gather_reviews_for_one_app(
     priority_value = priority_calculator.calculate_priority()
     priority_calculator.write_priority(priority_value)
 
-    if at_least_one_write:
+    trusted = finish_reason in TRUSTED_FINISH_REASONS
+    if trusted and at_least_one_write:
         write_recent_entries(base_path, appid, recent_reviews)
 
-    return True, fragment_path
+    if trusted and steam_total_this_run is not None:
+        write_run_data(
+            base_path,
+            appid,
+            until_timestamp=until_timestamp,
+            counted_this_run=counted_this_run,
+            total_new=steam_total_this_run,
+            finish_reason=finish_reason or "unknown",
+        )
+
+    # Incomplete / aborted crawls are not checkpointed as success
+    return trusted, fragment_path if trusted else None
 
 
 def publish_remote_state(
@@ -235,6 +258,60 @@ def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
     fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
     for fragment_path in fragment_directory.glob("*.db.tmp"):
         fragment_path.unlink(missing_ok=True)
+
+
+def _count_margin(expected: int) -> int:
+    return max(RUN_COUNT_MARGIN_FLOOR, int(RUN_COUNT_MARGIN_REL * max(expected, 0)))
+
+
+def write_run_data(
+    base_path: str | Path,
+    appid: int,
+    *,
+    until_timestamp: int | None,
+    counted_this_run: int,
+    total_new: int,
+    finish_reason: str,
+) -> None:
+    """Record one trusted crawl in run_data (history + discrepancy evidence)."""
+    info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+
+    with InfoDatabase(info_db_path) as database, database.session() as session:
+        previous = session.scalar(
+            select(RunData)
+            .where(RunData.appid == appid)
+            .order_by(RunData.recorded_at.desc(), RunData.id.desc())
+            .limit(1)
+        )
+        total_old = int(previous.total_new) if previous is not None else 0
+        total_counted_before = int(previous.total_counted) if previous is not None else 0
+        expected_this_run = max(0, total_new - total_old)
+        total_counted = total_counted_before + counted_this_run
+
+        session.add(
+            RunData(
+                appid=appid,
+                recorded_at=datetime.now(UTC),
+                until_timestamp=until_timestamp,
+                expected_this_run=expected_this_run,
+                counted_this_run=counted_this_run,
+                total_old=total_old,
+                total_new=total_new,
+                total_counted=total_counted,
+                finish_reason=finish_reason,
+            )
+        )
+        session.commit()
+
+        delta = abs(counted_this_run - expected_this_run)
+        if delta > _count_margin(expected_this_run):
+            print(
+                f"warning: run_data discrepancy appid={appid} "
+                f"expected_this_run={expected_this_run} counted_this_run={counted_this_run} "
+                f"total_old={total_old} total_new={total_new} "
+                f"finish_reason={finish_reason}",
+                flush=True,
+            )
 
 
 def clear_recent_entries_for_apps(

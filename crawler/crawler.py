@@ -21,6 +21,8 @@ class ReviewsCrawler:
     REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
     MAX_ATTEMPTS: ClassVar[int] = 15
     DELAY_BETWEEN_PAGES: ClassVar[float] = 0.5
+    BASE_DELAY: ClassVar[float] = 10.0
+    MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsDB/0.1"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
@@ -32,7 +34,7 @@ class ReviewsCrawler:
         "review_type": "all",  # all | positive | negative
         "purchase_type": "all",  # all | steam | non_steam_purchase
         "num_per_page": 100,  # 1-100
-        "filter_offtopic_activity": 0,  # 0 = include review bombs
+        "filter_offtopic_activity": 0,  # 0 = include offtopic activity
     }
 
     def __init__(
@@ -47,6 +49,10 @@ class ReviewsCrawler:
         self._timeout = timeout or self.TIMEOUT
         self._log = logger or CrawlerLogger(max_lines=log_max_lines)
         self.session: aiohttp.ClientSession | None = None
+        # Filled during fetch_app_reviews; read by the pipeline after the generator ends
+        self.reviews_counted: int = 0
+        self.steam_reviews_total: int | None = None
+        self.finish_reason: str | None = None
 
     async def close(self) -> None:
         if self.session is not None and not self.session.closed:
@@ -74,7 +80,9 @@ class ReviewsCrawler:
         parameters = {**self.QUERY_PARAMETERS_BASE}
         seen_cursors: deque[str] = deque(maxlen=50)
         pages = 0
-        total_reviews = 0
+        self.reviews_counted = 0
+        self.steam_reviews_total = None
+        self.finish_reason = None
 
         # pass app_id to write into .log of the same name
         self._log.setup_app_file(app_id)
@@ -90,19 +98,31 @@ class ReviewsCrawler:
             current_cursor = parameters["cursor"]
             self._log.page_fetch(app_id, current_cursor)
 
+            # reviews_total only appears on the first page; capture once
+            need_summary = self.steam_reviews_total is None
+
             fetch_started = time.monotonic()
-            reviews_page, new_cursor = await self._fetch_single_page(
+            reviews_page, new_cursor, query_summary = await self._fetch_single_page(
                 app_id=app_id,
                 full_endpoint=full_endpoint,
                 parameters=parameters,
+                include_summary=need_summary,
             )
             fetch_lasted = time.monotonic() - fetch_started
+
+            if need_summary and query_summary is not None:
+                total_reviews_fetched = query_summary.get("total_reviews")
+                # defensive check to ensure an int
+                if isinstance(total_reviews_fetched, int) and not isinstance(
+                    total_reviews_fetched, bool
+                ):
+                    self.steam_reviews_total = total_reviews_fetched
 
             # terminal conditions: never persist a page we can't continue from
             if self.check_terminal_conditions(
                 app_id=app_id,
                 pages=pages,
-                total_reviews=total_reviews,
+                total_reviews=self.reviews_counted,
                 reviews_page=reviews_page,
                 current_cursor=current_cursor,
                 new_cursor=new_cursor,
@@ -123,7 +143,7 @@ class ReviewsCrawler:
             processing_lasted = time.monotonic() - yielded_at
 
             pages += 1
-            total_reviews += len(reviews_page)
+            self.reviews_counted += len(reviews_page)
 
             # to fetch next page the cursor from a response is needed in the next call
             parameters["cursor"] = new_cursor
@@ -137,7 +157,7 @@ class ReviewsCrawler:
                 app_id,
                 pages,
                 len(reviews_page),
-                total_reviews,
+                self.reviews_counted,
                 current_cursor,
                 new_cursor,
                 fetch_lasted,
@@ -147,7 +167,10 @@ class ReviewsCrawler:
             )
 
             if reached_until_date:
-                self._log.crawl_finished(app_id, "until_timestamp", pages, total_reviews)
+                self.finish_reason = "frontier_reached"
+                self._log.crawl_finished(
+                    app_id, "until_timestamp", pages, self.reviews_counted
+                )
                 break
 
             await asyncio.sleep(remaining_delay)
@@ -172,15 +195,19 @@ class ReviewsCrawler:
                 and new_cursor not in seen_cursors
             ):
                 return False
+            self.finish_reason = "exhausted"
             self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
             return True
         if not new_cursor:
+            self.finish_reason = "exhausted"
             self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
             return True
         if new_cursor == current_cursor:
+            self.finish_reason = "aborted"
             self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
             return True
         if new_cursor in seen_cursors:
+            self.finish_reason = "aborted"
             self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
             return True
         return False
@@ -219,12 +246,11 @@ class ReviewsCrawler:
         app_id: int,
         full_endpoint: str,
         parameters: dict,
-    ) -> tuple[list[dict], str | None]:
+        include_summary: bool = False,
+    ) -> tuple[list[dict], str | None, dict | None]:
         assert self.session is not None
 
         attempt = 0
-        base_delay = 10.0
-        max_delay = 300
         cursor = parameters.get("cursor")
 
         while True:
@@ -233,17 +259,28 @@ class ReviewsCrawler:
             try:
                 async with self.session.get(full_endpoint, params=parameters) as response:
                     wait_time = self._get_wait_time(
-                        response, attempt, base_delay, max_delay
+                        response, attempt, self.BASE_DELAY, self.MAX_DELAY
                     )
                     if wait_time == 0:
                         data = await response.json()
                         if data.get("success") == 1:
                             if attempt > 1:
                                 self._log.recovered(app_id, cursor, attempt)
-                            return data.get("reviews", []) or [], data.get("cursor")
+
+                            summary = None
+                            if include_summary:
+                                raw_summary = data.get("query_summary")
+                                if isinstance(raw_summary, dict):
+                                    summary = raw_summary
+
+                            return (
+                                data.get("reviews", []) or [],
+                                data.get("cursor"),
+                                summary,
+                            )
 
                         # retry delay for malformed successful responses
-                        wait_time = base_delay
+                        wait_time = self.BASE_DELAY
                         self._log.api_logical_failure(
                             app_id, cursor, attempt, data.get("success"), wait_time
                         )
@@ -255,7 +292,9 @@ class ReviewsCrawler:
                     await response.release()
 
             except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
-                wait_time = self._get_wait_time(exc, attempt, base_delay, max_delay)
+                wait_time = self._get_wait_time(
+                    exc, attempt, self.BASE_DELAY, self.MAX_DELAY
+                )
                 self._log.request_error(app_id, cursor, attempt, exc, wait_time)
 
             if attempt >= self.MAX_ATTEMPTS:
