@@ -53,7 +53,7 @@ async def iterate_over_apps(
             appids=set_appid_list,
         )
         print(
-            f"Warning: cleared recent_entries for {cleared} app(s). ",
+            f"Warning: cleared {cleared} recent_entries. ",
             flush=True,
         )
 
