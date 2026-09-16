@@ -196,7 +196,7 @@ class InfoFetcher:
 
         changed = 0
         timeout = aiohttp.ClientTimeout(total=self.STORE_TIMEOUT)
-        headers = {"User-Agent": "SteamReviewsInfoDB/0.1"}
+        headers = {"User-Agent": "SteamReviewsLive/0.2"}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
             with database.session() as session:
                 for index, appid in enumerate(appids, start=1):
