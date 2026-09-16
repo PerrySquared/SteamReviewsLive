@@ -94,7 +94,7 @@ class RunData(Model):
     totals come from the latest RunData for that appid.
     """
 
-    __tablename__ = "run_data"
+    __tablename__ = "rundatas"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     appid: Mapped[int] = mapped_column(ForeignKey("apps.appid"), index=True)
