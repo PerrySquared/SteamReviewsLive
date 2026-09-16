@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         action="store_true",
         help=(
-            "WARNING: delete recent_entries frontiers before the run. "
+            "WARNING: deletes recent_entries frontiers before the run. "
             "Without --until-timestamp this forces a full reviews fetch from the "
             "API head for affected apps (still limited by filter=recent). "
             "With --appids, only those apps are cleared; otherwise all apps."
