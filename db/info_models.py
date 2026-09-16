@@ -63,6 +63,7 @@ class App(Model):
         default=lambda: datetime.now(UTC),
     )
     recent_entries: Mapped[list[RecentEntry]] = relationship(back_populates="app")
+    run_data: Mapped[list[RunData]] = relationship(back_populates="app")
 
 
 class RecentEntry(Model):
@@ -84,6 +85,32 @@ class Meta(Model):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     changenumber: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     scanned_to: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class RunData(Model):
+    """Per-crawl run stats (and discrepancy evidence when counts diverge).
+
+    One row per trusted successful finish. No extra columns on App — prior
+    totals come from the latest RunData for that appid.
+    """
+
+    __tablename__ = "run_data"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    appid: Mapped[int] = mapped_column(ForeignKey("apps.appid"), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
+    until_timestamp: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    expected_this_run: Mapped[int] = mapped_column(Integer, nullable=False)
+    counted_this_run: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_old: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_new: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_counted: Mapped[int] = mapped_column(Integer, nullable=False)
+    finish_reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    app: Mapped[App] = relationship(back_populates="run_data")
 
 
 class InfoDatabase:
