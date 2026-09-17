@@ -127,8 +127,6 @@ from pipeline.loop import gather_reviews_for_one_app, iterate_over_apps
 from pipeline.queue import (
     MinPriority,
     get_filtered_appids,
-    get_filtered_appids_local,
-    get_filtered_appids_remote,
     parse_min_priority,
 )
 
@@ -138,8 +136,6 @@ __all__ = [
     "MinPriority",
     "gather_reviews_for_one_app",
     "get_filtered_appids",
-    "get_filtered_appids_local",
-    "get_filtered_appids_remote",
     "iterate_over_apps",
     "parse_min_priority",
     "read_checkpoint",

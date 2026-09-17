@@ -15,19 +15,29 @@ Hub layout (dataset repo):
     info/steam_apps_info.db
     checkpoints/checkpoint.json
     apps/<appid>/<YYYYMMDDTHHMMSSZ>.db
+
+Publishes that finish an app use a single ``create_commit`` (fragment +
+checkpoint + info.db) so the Hub either accepts the whole bundle or none of
+it. Retries apply to that commit as a unit.
 """
 
 from __future__ import annotations
 
 import os
+import random
+import time
 from pathlib import Path
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
 # Paths inside the dataset repo
 INFO_DB_REPO_PATH = "info/steam_apps_info.db"
 CHECKPOINT_REPO_PATH = "checkpoints/checkpoint.json"
+
+DEFAULT_COMMIT_ATTEMPTS = 5
+DEFAULT_COMMIT_BASE_DELAY = 2.0
+DEFAULT_COMMIT_MAX_DELAY = 60.0
 
 
 class HfStore:
@@ -72,59 +82,144 @@ class HfStore:
 
         return True
 
-    def upload_file(
+    def pull_workspace(self, base_path: str | Path) -> None:
+        """Replace local info.db + checkpoint with Hub copies (clean slate).
+
+        Existing local files are removed first so a failed or partial download
+        cannot leave a mix of stale local state and Hub state.
+        """
+        base = Path(base_path)
+        info_local = base / "db" / "info" / "steam_apps_info.db"
+        checkpoint_local = base / "checkpoints" / "checkpoint.json"
+
+        info_local.unlink(missing_ok=True)
+        checkpoint_local.unlink(missing_ok=True)
+
+        self.download_file(INFO_DB_REPO_PATH, info_local)
+        self.download_file(CHECKPOINT_REPO_PATH, checkpoint_local)
+
+    def commit_paths(
         self,
-        local_path: Path,
-        path_in_repo: str,
+        files: list[tuple[Path, str]],
         *,
-        commit_message: str | None = None,
+        commit_message: str,
+        attempts: int = DEFAULT_COMMIT_ATTEMPTS,
     ) -> None:
-        local_path = Path(local_path)
+        """Atomically commit one or more local files to the dataset repo.
 
-        if not local_path.is_file():
-            raise FileNotFoundError(f"nothing to upload: {local_path}")
+        ``files`` is a list of ``(local_path, path_in_repo)``. A single
+        ``create_commit`` either lands fully or not at all.
+        """
+        operations: list[CommitOperationAdd] = []
 
-        self._api.upload_file(
-            path_or_fileobj=str(local_path),
-            path_in_repo=path_in_repo,
-            repo_id=self.repo_id,
-            repo_type=self.repo_type,
-            commit_message=commit_message or f"update {path_in_repo}",
-            token=None,
+        for local_path, path_in_repo in files:
+            local_path = Path(local_path)
+            if not local_path.is_file():
+                raise FileNotFoundError(f"Nothing to upload: {local_path}")
+            operations.append(
+                CommitOperationAdd(
+                    path_in_repo=path_in_repo,
+                    path_or_fileobj=str(local_path.resolve()),
+                )
+            )
+
+        if not operations:
+            return
+
+        last_exc: BaseException | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                self._api.create_commit(
+                    repo_id=self.repo_id,
+                    repo_type=self.repo_type,
+                    operations=operations,
+                    commit_message=commit_message,
+                    token=None,
+                )
+
+                if attempt > 1:
+                    print(
+                        f"HF commit ok after retry attempt={attempt} "
+                        f"msg={commit_message!r}",
+                        flush=True,
+                    )
+
+                return
+
+            # any exception means upload failure - must be retried
+            except Exception as exc:  # noqa
+                last_exc = exc
+
+                if attempt >= attempts:
+                    break
+
+                wait = min(
+                    DEFAULT_COMMIT_MAX_DELAY,
+                    DEFAULT_COMMIT_BASE_DELAY * (2 ** (attempt - 1)),
+                ) + random.uniform(0, 1)
+
+                print(
+                    f"Warning: HF commit failed attempt={attempt}/{attempts} "
+                    f"wait={wait:.1f}s msg={commit_message!r} err={exc}",
+                    flush=True,
+                )
+
+                time.sleep(wait)
+
+        print(
+            f"Error: HF commit gave up after {attempts} attempts "
+            f"msg={commit_message!r} err={last_exc}",
+            flush=True,
         )
 
-    def pull_workspace(self, base_path: str | Path) -> None:
-        """Mirror info.db + checkpoint into the local working tree (if present)."""
+        assert last_exc is not None
+        raise last_exc
+
+    def publish_app_bundle(
+        self,
+        base_path: str | Path,
+        appid: int,
+        fragment_path: Path | None = None,
+    ) -> None:
+        """One atomic commit for a finished app: checkpoint + info.db, and
+        fragment when there was something to store.
+        """
         base = Path(base_path)
         info_local = base / "db" / "info" / "steam_apps_info.db"
         ckpt_local = base / "checkpoints" / "checkpoint.json"
 
-        self.download_file(INFO_DB_REPO_PATH, info_local)
-        self.download_file(CHECKPOINT_REPO_PATH, ckpt_local)
+        files: list[tuple[Path, str]] = [
+            (ckpt_local, CHECKPOINT_REPO_PATH),
+            (info_local, INFO_DB_REPO_PATH),
+        ]
+
+        if fragment_path is not None:
+            fragment_path = Path(fragment_path)
+            files.insert(0, (fragment_path, f"apps/{appid}/{fragment_path.name}"))
+            msg = f"appid={appid} fragment={fragment_path.name} + checkpoint + info.db"
+        else:
+            msg = f"appid={appid} checkpoint + info.db (no new reviews)"
+
+        self.commit_paths(files, commit_message=msg)
 
     def publish_info_db(self, base_path: str | Path) -> None:
+        """Upload info.db alone (e.g. after a PICS job)."""
         local = Path(base_path) / "db" / "info" / "steam_apps_info.db"
 
         if local.is_file():
-            self.upload_file(local, INFO_DB_REPO_PATH, commit_message="update info.db")
+            self.commit_paths(
+                [(local, INFO_DB_REPO_PATH)],
+                commit_message="update info.db",
+            )
 
     def publish_checkpoint(self, base_path: str | Path) -> None:
         local = Path(base_path) / "checkpoints" / "checkpoint.json"
 
         if local.is_file():
-            self.upload_file(
-                local, CHECKPOINT_REPO_PATH, commit_message="update checkpoint"
+            self.commit_paths(
+                [(local, CHECKPOINT_REPO_PATH)],
+                commit_message="update checkpoint",
             )
-
-    def publish_fragment(self, local_db: Path, appid: int) -> None:
-        local_db = Path(local_db)
-        path_in_repo = f"apps/{appid}/{local_db.name}"
-
-        self.upload_file(
-            local_db,
-            path_in_repo,
-            commit_message=f"reviews fragment appid={appid} {local_db.name}",
-        )
 
     def auth_mode_hint(self) -> str:
         """Non-secret description of how auth will be resolved (for logs)."""

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
 
 from sqlalchemy import or_, select
 
@@ -47,23 +46,12 @@ def appids_query(min_priority: MinPriority):
 
 
 def get_filtered_appids(
-    workspace: Literal["local", "remote"],
     min_priority: MinPriority,
     base_path: str | Path,
 ):
-    if workspace == "local":
-        return get_filtered_appids_local(base_path, min_priority)
-    if workspace == "remote":
-        return get_filtered_appids_remote(base_path, min_priority)
-    return None
-
-
-def get_filtered_appids_local(base_path: str | Path, min_priority: MinPriority):
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+
     with InfoDatabase(info_db_path) as database, database.session() as session:
         return session.scalars(appids_query(min_priority)).all()
 
-
-def get_filtered_appids_remote(base_path: str | Path, min_priority: MinPriority):
-    # After HF mirror, the local info.db path is the working copy.
-    return get_filtered_appids_local(base_path, min_priority)
+    return None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,6 +32,20 @@ class RunBudgetExceeded(Exception):
     pass
 
 
+@dataclass
+class GatherResult:
+    """Crawl outcome for one app."""
+
+    trusted: bool
+    fragment_path: Path | None
+    until_timestamp: int | None
+    recent_reviews: list[dict]
+    counted_this_run: int
+    steam_total_this_run: int | None
+    finish_reason: str | None
+    priority_calculator: PriorityCalculator
+
+
 async def iterate_over_apps(
     base_path: str | Path = BASE_PATH,
     min_priority: MinPriority = 0,
@@ -47,16 +62,6 @@ async def iterate_over_apps(
     start_time = datetime.now(UTC)
     store: HfStore | None = None
 
-    if clear_recent_entries:
-        cleared = clear_recent_entries_for_apps(
-            base_path,
-            appids=set_appid_list,
-        )
-        print(
-            f"Warning: cleared {cleared} recent_entries. ",
-            flush=True,
-        )
-
     if workspace == "remote":
         if not hf_repo:
             raise ValueError(
@@ -66,7 +71,20 @@ async def iterate_over_apps(
         store = HfStore(hf_repo)
         print(f"HF auth mode: {store.auth_mode_hint()}", flush=True)
         store.ensure_repo()
+        # clean slate before pull: drop local fragments, info.db, checkpoint
+        # so Hub downloads are not mixed with leftover local state
+        discard_all_local_fragments(base_path)
         store.pull_workspace(base_path)
+
+    if clear_recent_entries:
+        cleared = clear_recent_entries_for_apps(
+            base_path,
+            appids=set_appid_list,
+        )
+        print(
+            f"Warning: cleared {cleared} recent_entries.",
+            flush=True,
+        )
 
     checkpoint = read_checkpoint(
         base_path,
@@ -81,7 +99,7 @@ async def iterate_over_apps(
         _persist_checkpoint(checkpoint, base_path)
 
     if set_appid_list is None:
-        appid_list = get_filtered_appids(workspace, min_priority, base_path) or []
+        appid_list = get_filtered_appids(min_priority, base_path) or []
     else:
         appid_list = set_appid_list
 
@@ -95,7 +113,7 @@ async def iterate_over_apps(
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
             discard_abandoned_fragment(appid, base_path)
 
-            success, fragment_path = await gather_reviews_for_one_app(
+            result = await gather_reviews_for_one_app(
                 appid,
                 base_path,
                 until_timestamp_global,
@@ -103,21 +121,51 @@ async def iterate_over_apps(
                 max_minutes,
                 log_max_lines=log_max_lines,
             )
-            if success:
-                write_checkpoint(
-                    appid,
-                    base_path,
-                    min_priority=min_priority,
-                    until_timestamp=until_timestamp_global,
-                    workspace=workspace,
-                )
-                publish_remote_state(store, base_path, appid, fragment_path)
+
+            if not result.trusted:
+                continue
+
+            # priority always: zero/no-new reviews = lowest priority
+            priority_value = result.priority_calculator.calculate_priority()
+            result.priority_calculator.write_priority(priority_value)
+
+            # record RunData if discrepancies appear (purely informational)
+            write_run_data(
+                base_path,
+                appid,
+                until_timestamp=result.until_timestamp,
+                counted_this_run=result.counted_this_run,
+                total_new=result.steam_total_this_run or 0,
+                finish_reason=result.finish_reason or "unknown",
+            )
+
+            # RecentEntry requires newest-review rows from this crawl
+            if result.fragment_path is not None and result.recent_reviews:
+                write_recent_entries(base_path, appid, result.recent_reviews)
+
+            write_checkpoint(
+                appid,
+                base_path,
+                min_priority=min_priority,
+                until_timestamp=until_timestamp_global,
+                workspace=workspace,
+            )
+
+            # remote: atomic commit (fragment optional). local: keep fragment
+            if store is not None:
+                fragment = result.fragment_path
+                if fragment is not None and not fragment.is_file():
+                    raise RuntimeError(
+                        f"trusted run missing fragment file (appid={appid})"
+                    )
+                # publish failure after retries: raise. Next job clean-pulls Hub
+                store.publish_app_bundle(base_path, appid, fragment)
+                if fragment is not None:
+                    discard_fragment_tree(appid, base_path)
 
         except RunBudgetExceeded:
             budget_hit = True
             break
-
-    publish_remote_state(store, base_path)
 
     return "runtime_budget_exceeded" if budget_hit else "drained"
 
@@ -129,7 +177,8 @@ async def gather_reviews_for_one_app(
     start_time: datetime,
     max_minutes: int | None,
     log_max_lines: int | None = None,
-) -> tuple[bool, Path | None]:
+) -> GatherResult:
+    """Crawl reviews into a local fragment."""
     recent_reviews: list[dict] = []
     until_timestamp = (
         until_timestamp_global
@@ -158,7 +207,7 @@ async def gather_reviews_for_one_app(
 
             at_least_one_write = True
 
-            # capture the first fetched page (cursor="*") for a future reference
+            # first page (cursor="*") for RecentEntry frontier later
             if not recent_reviews:
                 recent_reviews = page
 
@@ -171,51 +220,49 @@ async def gather_reviews_for_one_app(
     elif at_least_one_write:
         fragment_path = writer.db_path
 
-    priority_value = priority_calculator.calculate_priority()
-    priority_calculator.write_priority(priority_value)
-
+    # trusted finish even with zero pages (no reviews / no new reviews) so the
+    # app is checkpointed and not retried forever this cadence
     trusted = finish_reason in TRUSTED_FINISH_REASONS
-    if trusted and at_least_one_write:
-        write_recent_entries(base_path, appid, recent_reviews)
 
-    if trusted and steam_total_this_run is not None:
-        write_run_data(
-            base_path,
-            appid,
-            until_timestamp=until_timestamp,
-            counted_this_run=counted_this_run,
-            total_new=steam_total_this_run,
-            finish_reason=finish_reason or "unknown",
-        )
-
-    # Incomplete / aborted crawls are not checkpointed as success
-    return trusted, fragment_path if trusted else None
+    return GatherResult(
+        trusted=trusted,
+        fragment_path=fragment_path if at_least_one_write else None,
+        until_timestamp=until_timestamp,
+        recent_reviews=recent_reviews,
+        counted_this_run=counted_this_run,
+        steam_total_this_run=steam_total_this_run,
+        finish_reason=finish_reason,
+        priority_calculator=priority_calculator,
+    )
 
 
-def publish_remote_state(
-    store: HfStore | None,
-    base_path: str | Path,
-    appid: int | None = None,
-    fragment_path: Path | None = None,
-) -> None:
-    """Upload checkpoint + info.db; optionally one fragment, then delete it locally.
+def discard_fragment_tree(appid: int, base_path: str | Path) -> None:
+    """Delete all fragment files for an app (including .db.tmp) and empty dir."""
+    fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
 
-    No-op when store is None (local workspace).
-    """
-    if store is None:
+    if not fragment_directory.is_dir():
         return
 
-    if appid is not None and fragment_path is not None and fragment_path.is_file():
-        store.publish_fragment(fragment_path, appid)
-        fragment_path.unlink(missing_ok=True)
+    for path in fragment_directory.glob("*"):
+        if path.is_file():
+            path.unlink(missing_ok=True)
 
-        try:
-            fragment_path.parent.rmdir()
-        except OSError:
-            pass
+    try:
+        fragment_directory.rmdir()
+    except OSError:
+        pass
 
-    store.publish_checkpoint(base_path)
-    store.publish_info_db(base_path)
+
+def discard_all_local_fragments(base_path: str | Path) -> None:
+    """Remove any leftover db/apps/* fragments (fresh GHA has none)."""
+    apps_root = Path(base_path) / "db" / "apps"
+
+    if not apps_root.is_dir():
+        return
+
+    for app_dir in apps_root.iterdir():
+        if app_dir.is_dir() and app_dir.name.isdigit():
+            discard_fragment_tree(int(app_dir.name), base_path)
 
 
 def get_recent_timestamp(base_path: str | Path, appid: int):
