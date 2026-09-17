@@ -123,6 +123,9 @@ async def iterate_over_apps(
             )
 
             if not result.trusted:
+                # drop partial/aborted fragments so local mode does not keep
+                # orphans; remote start is also wipe-all, but same path is fine
+                discard_fragment_tree(appid, base_path)
                 continue
 
             # priority always: zero/no-new reviews = lowest priority
