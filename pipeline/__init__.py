@@ -4,9 +4,9 @@ Supports two modes:
 - local  : everything stays on disk (info.db, checkpoint.json, db fragments)
 - remote : Hugging Face dataset is the source of truth (download → work → upload)
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------
 # Common steps (both local and remote)
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------
 
 1. Start pipeline with two arguments:
     - mode: "local" | "remote"

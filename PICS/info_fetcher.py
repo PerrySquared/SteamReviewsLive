@@ -381,9 +381,40 @@ def main(
         "--vacuum", action="store_true", help="Run SQLite VACUUM after update."
     )
 
+    parser.add_argument(
+        "--workspace",
+        choices=("local", "remote"),
+        default="local",
+        help="Storage mode (default: local). remote pulls/pushes info.db via HF.",
+    )
+
+    parser.add_argument(
+        "--hf-repo",
+        type=str,
+        default=None,
+        help=(
+            "HF dataset repo for --workspace remote "
+            "(e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
+        ),
+    )
+
     args = parser.parse_args(argv)
 
     try:
+        store = None
+        if args.workspace == "remote":
+            if not args.hf_repo:
+                raise ValueError(
+                    "workspace='remote' requires --hf-repo user/dataset-name"
+                )
+            from pipeline.hf_store import HfStore
+
+            store = HfStore(args.hf_repo)
+            InfoFetcher._log(f"HF auth mode: {store.auth_mode_hint()}")
+            store.ensure_repo()
+            # Clean-slate pull so incremental PICS starts from Hub info.db.
+            store.pull_workspace(args.base_path)
+
         result = InfoFetcher(args.base_path).update(
             scan_to=args.scan_to,
             scan_from=args.scan_from,
@@ -391,6 +422,11 @@ def main(
             release_scope=args.release_scope,
             vacuum_after=args.vacuum,
         )
+
+        if store is not None:
+            store.publish_info_db(args.base_path)
+            InfoFetcher._log("published info.db to HF")
+
     except (OSError, RuntimeError, ValueError) as exc:
         InfoFetcher._log(f"error: {exc}")
         return 1
