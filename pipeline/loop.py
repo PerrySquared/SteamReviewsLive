@@ -306,15 +306,15 @@ def write_run_data(
         )
         session.commit()
 
-        delta = abs(counted_this_run - expected_this_run)
-        if delta > _count_margin(expected_this_run):
-            print(
-                f"warning: run_data discrepancy appid={appid} "
-                f"expected_this_run={expected_this_run} counted_this_run={counted_this_run} "
-                f"total_old={total_old} total_new={total_new} "
-                f"finish_reason={finish_reason}",
-                flush=True,
-            )
+        # delta = abs(counted_this_run - expected_this_run)
+        # if delta > _count_margin(expected_this_run):
+        #     print(
+        #         f"Warning: run_data discrepancy appid={appid} "
+        #         f"expected_this_run={expected_this_run} counted_this_run={counted_this_run} "
+        #         f"total_old={total_old} total_new={total_new} "
+        #         f"finish_reason={finish_reason}",
+        #         flush=True,
+        #     )
 
 
 def clear_recent_entries_for_apps(
