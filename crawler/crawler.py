@@ -175,7 +175,15 @@ class ReviewsCrawler:
 
             await asyncio.sleep(remaining_delay)
 
-        self._log.trim_log_file()
+        # clean finish -> drop log (disk), aborted / incomplete -> keep (trimmed)
+        if self.finish_reason in {
+            "exhausted_page",
+            "exhausted_cursor",
+            "frontier_reached",
+        }:
+            self._log.discard_app_log()
+        else:
+            self._log.trim_log_file()
 
     def check_terminal_conditions(
         self,

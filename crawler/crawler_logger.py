@@ -65,6 +65,26 @@ class CrawlerLogger:
         self._log_path = log_path
         return log_path
 
+    def close_app_file(self) -> None:
+        """Detach and close the active per-app file handler."""
+        if self._file_handler is not None:
+            self._log.removeHandler(self._file_handler)
+            self._file_handler.close()
+            self._file_handler = None
+
+    def discard_app_log(self) -> None:
+        """Remove the active per-app log after a clean finish (saves disk)."""
+        path = self._log_path
+        self.close_app_file()
+        self._log_path = None
+
+        if path is not None:
+            path.unlink(missing_ok=True)
+            # RotatingFileHandler may have left backups (appid.log.1 …)
+            for backup in path.parent.glob(f"{path.name}.*"):
+                if backup.is_file():
+                    backup.unlink(missing_ok=True)
+
     def trim_log_file(self) -> None:
         """Keep the first 100 and last ``max_lines`` lines of the active log."""
         if self.max_lines is None or self.max_lines <= 0 or self._log_path is None:
