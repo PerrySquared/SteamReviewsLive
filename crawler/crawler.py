@@ -94,96 +94,100 @@ class ReviewsCrawler:
             parameters.get("purchase_type"),
         )
 
-        while True:
-            current_cursor = parameters["cursor"]
-            self._log.page_fetch(app_id, current_cursor)
+        try:
+            while True:
+                current_cursor = parameters["cursor"]
+                self._log.page_fetch(app_id, current_cursor)
 
-            # reviews_total only appears on the first page; capture once
-            need_summary = self.steam_reviews_total is None
+                # reviews_total only appears on the first page; capture once
+                need_summary = self.steam_reviews_total is None
 
-            fetch_started = time.monotonic()
-            reviews_page, new_cursor, query_summary = await self._fetch_single_page(
-                app_id=app_id,
-                full_endpoint=full_endpoint,
-                parameters=parameters,
-                include_summary=need_summary,
-            )
-            fetch_lasted = time.monotonic() - fetch_started
-
-            if need_summary and query_summary is not None:
-                total_reviews_fetched = query_summary.get("total_reviews")
-                # defensive check to ensure an int
-                if isinstance(total_reviews_fetched, int) and not isinstance(
-                    total_reviews_fetched, bool
-                ):
-                    self.steam_reviews_total = total_reviews_fetched
-
-            # terminal conditions: never persist a page we can't continue from
-            if self.check_terminal_conditions(
-                app_id=app_id,
-                pages=pages,
-                total_reviews=self.reviews_counted,
-                reviews_page=reviews_page,
-                current_cursor=current_cursor,
-                new_cursor=new_cursor,
-                seen_cursors=seen_cursors,
-            ):
-                break
-
-            reviews_page, reached_until_date = self.handle_timestamp_cutoff(
-                reviews_page, until_timestamp
-            )
-
-            # Start the throttle interval before yielding so page processing
-            # does not add another full delay before the next request.
-            next_delay = self.DELAY_BETWEEN_PAGES + random.uniform(0, 0.1)
-
-            yielded_at = time.monotonic()
-            yield reviews_page
-            processing_lasted = time.monotonic() - yielded_at
-
-            pages += 1
-            self.reviews_counted += len(reviews_page)
-
-            # to fetch next page the cursor from a response is needed in the next call
-            parameters["cursor"] = new_cursor
-            # for pylance ony, terminal conditions prevent this ever firing
-            assert new_cursor is not None
-            seen_cursors.append(new_cursor)
-
-            remaining_delay = max(0.0, next_delay - processing_lasted)
-
-            self._log.page_saved(
-                app_id,
-                pages,
-                len(reviews_page),
-                self.reviews_counted,
-                current_cursor,
-                new_cursor,
-                fetch_lasted,
-                next_delay,
-                processing_lasted,
-                remaining_delay,
-            )
-
-            if reached_until_date:
-                self.finish_reason = "frontier_reached"
-                self._log.crawl_finished(
-                    app_id, "until_timestamp", pages, self.reviews_counted
+                fetch_started = time.monotonic()
+                fetched = await self._fetch_single_page(
+                    app_id=app_id,
+                    full_endpoint=full_endpoint,
+                    parameters=parameters,
+                    include_summary=need_summary,
                 )
-                break
+                fetch_lasted = time.monotonic() - fetch_started
 
-            await asyncio.sleep(remaining_delay)
+                # None = request exhausted; otherwise (reviews, cursor, summary),
+                # terminal check runs before unpack so failure shares the same path
+                if self.check_terminal_conditions(
+                    app_id=app_id,
+                    pages=pages,
+                    total_reviews=self.reviews_counted,
+                    fetched=fetched,
+                    current_cursor=current_cursor,
+                    seen_cursors=seen_cursors,
+                ):
+                    break
 
-        # clean finish -> drop log (disk), aborted / incomplete -> keep (trimmed)
-        if self.finish_reason in {
-            "exhausted_page",
-            "exhausted_cursor",
-            "frontier_reached",
-        }:
-            self._log.discard_app_log()
-        else:
-            self._log.trim_log_file()
+                assert fetched is not None
+                reviews_page, new_cursor, query_summary = fetched
+
+                if need_summary and query_summary is not None:
+                    total_reviews_fetched = query_summary.get("total_reviews")
+                    # defensive check to ensure an int
+                    if isinstance(total_reviews_fetched, int) and not isinstance(
+                        total_reviews_fetched, bool
+                    ):
+                        self.steam_reviews_total = total_reviews_fetched
+
+                reviews_page, reached_until_date = self.handle_timestamp_cutoff(
+                    reviews_page, until_timestamp
+                )
+
+                # Start the throttle interval before yielding so page processing
+                # does not add another full delay before the next request.
+                next_delay = self.DELAY_BETWEEN_PAGES + random.uniform(0, 0.1)
+
+                yielded_at = time.monotonic()
+                yield reviews_page
+                processing_lasted = time.monotonic() - yielded_at
+
+                pages += 1
+                self.reviews_counted += len(reviews_page)
+
+                # to fetch next page the cursor from a response is needed in the next call
+                parameters["cursor"] = new_cursor
+                # for pylance ony, terminal conditions prevent this ever firing
+                assert new_cursor is not None
+                seen_cursors.append(new_cursor)
+
+                remaining_delay = max(0.0, next_delay - processing_lasted)
+
+                self._log.page_saved(
+                    app_id,
+                    pages,
+                    len(reviews_page),
+                    self.reviews_counted,
+                    current_cursor,
+                    new_cursor,
+                    fetch_lasted,
+                    next_delay,
+                    processing_lasted,
+                    remaining_delay,
+                )
+
+                if reached_until_date:
+                    self.finish_reason = "frontier_reached"
+                    self._log.crawl_finished(
+                        app_id, "until_timestamp", pages, self.reviews_counted
+                    )
+                    break
+
+                await asyncio.sleep(remaining_delay)
+        finally:
+            # trusted -> delete log; aborted / incomplete -> keep (trimmed).
+            if self.finish_reason in {
+                "exhausted_page",
+                "exhausted_cursor",
+                "frontier_reached",
+            }:
+                self._log.discard_app_log()
+            else:
+                self._log.trim_log_file()
 
     def check_terminal_conditions(
         self,
@@ -191,11 +195,18 @@ class ReviewsCrawler:
         app_id: int,
         pages: int,
         total_reviews: int,
-        reviews_page: list[dict] | None,
+        fetched: tuple[list[dict], str | None, dict | None] | None,
         current_cursor: object | str | None,
-        new_cursor: str | None,
         seen_cursors: deque[str],
     ) -> bool:
+        # None from _fetch_single_page -> same soft abort as cursor stuck/loop
+        if fetched is None:
+            self.finish_reason = "aborted"
+            self._log.crawl_aborted(app_id, "request_exhausted", pages, total_reviews)
+            return True
+
+        reviews_page, new_cursor, _summary = fetched
+
         if not reviews_page:
             if (
                 new_cursor
@@ -203,21 +214,26 @@ class ReviewsCrawler:
                 and new_cursor not in seen_cursors
             ):
                 return False
+
             self.finish_reason = "exhausted_page"
             self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
             return True
+
         if not new_cursor:
             self.finish_reason = "exhausted_cursor"
             self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
             return True
+
         if new_cursor == current_cursor:
             self.finish_reason = "aborted"
             self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
             return True
+
         if new_cursor in seen_cursors:
             self.finish_reason = "aborted"
             self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
             return True
+
         return False
 
     def handle_timestamp_cutoff(
@@ -255,7 +271,8 @@ class ReviewsCrawler:
         full_endpoint: str,
         parameters: dict,
         include_summary: bool = False,
-    ) -> tuple[list[dict], str | None, dict | None]:
+    ) -> tuple[list[dict], str | None, dict | None] | None:
+        """Return ``(reviews, cursor, summary)``, or ``None`` after max attempts."""
         assert self.session is not None
 
         attempt = 0
@@ -307,10 +324,7 @@ class ReviewsCrawler:
 
             if attempt >= self.MAX_ATTEMPTS:
                 self._log.page_giving_up(app_id, cursor, self.MAX_ATTEMPTS)
-                raise RuntimeError(
-                    f"gave up after {self.MAX_ATTEMPTS} attempts "
-                    f"(app_id={app_id}, cursor={cursor})"
-                )
+                return None
 
             await asyncio.sleep(wait_time)
 
