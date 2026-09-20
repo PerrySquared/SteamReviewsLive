@@ -138,8 +138,8 @@ class ReviewsCrawler:
                     reviews_page, until_timestamp
                 )
 
-                # Start the throttle interval before yielding so page processing
-                # does not add another full delay before the next request.
+                # start the throttle interval before yielding so page processing
+                # does not add another full delay before the next request
                 next_delay = self.DELAY_BETWEEN_PAGES + random.uniform(0, 0.1)
 
                 yielded_at = time.monotonic()
@@ -179,7 +179,7 @@ class ReviewsCrawler:
 
                 await asyncio.sleep(remaining_delay)
         finally:
-            # trusted -> delete log; aborted / incomplete -> keep (trimmed).
+            # trusted -> delete log; aborted / incomplete -> keep (trimmed)
             if self.finish_reason in {
                 "exhausted_page",
                 "exhausted_cursor",
@@ -202,7 +202,7 @@ class ReviewsCrawler:
         # None from _fetch_single_page -> same soft abort as cursor stuck/loop
         if fetched is None:
             self.finish_reason = "aborted"
-            self._log.crawl_aborted(app_id, "request_exhausted", pages, total_reviews)
+            self._log.crawl_aborted(app_id, "none_fetch", pages, total_reviews)
             return True
 
         reviews_page, new_cursor, _summary = fetched

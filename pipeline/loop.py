@@ -132,15 +132,18 @@ async def iterate_over_apps(
             priority_value = result.priority_calculator.calculate_priority()
             result.priority_calculator.write_priority(priority_value)
 
-            # record RunData if discrepancies appear (purely informational)
-            write_run_data(
-                base_path,
-                appid,
-                until_timestamp=result.until_timestamp,
-                counted_this_run=result.counted_this_run,
-                total_new=result.steam_total_this_run or 0,
-                finish_reason=result.finish_reason or "unknown",
-            )
+            # RunData is append-only history. only write when there is
+            # API total_reviews, so a missing summary cannot insert total_new=0
+            # and poison the next run's expected_this_run baseline
+            if result.steam_total_this_run is not None:
+                write_run_data(
+                    base_path,
+                    appid,
+                    until_timestamp=result.until_timestamp,
+                    counted_this_run=result.counted_this_run,
+                    total_new=result.steam_total_this_run,
+                    finish_reason=result.finish_reason or "unknown",
+                )
 
             # RecentEntry requires newest-review rows from this crawl
             if result.fragment_path is not None and result.recent_reviews:
