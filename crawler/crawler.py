@@ -123,6 +123,7 @@ class ReviewsCrawler:
                 ):
                     break
 
+                # defensive. should never fire due to terminal condition coverage
                 assert fetched is not None
                 reviews_page, new_cursor, query_summary = fetched
 
