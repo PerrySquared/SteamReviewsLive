@@ -100,6 +100,7 @@ async def iterate_over_apps(
             until_timestamp=until_timestamp_global,
             workspace=workspace,
         )
+
     if clear_recent_entries:
         cleared = clear_recent_entries_for_apps(
             base_path,

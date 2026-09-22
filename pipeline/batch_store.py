@@ -65,11 +65,11 @@ def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
 
 
 def _merged_output_path(base_path: str | Path) -> Path:
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     out_dir = Path(base_path) / "db" / MERGED_DIR_NAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    return out_dir / f"{ts}.db"
+    return out_dir / f"{timestamp}.db"
 
 
 def merge_pending_fragments(base_path: str | Path) -> Path | None:
@@ -106,10 +106,12 @@ def delete_fragment_paths(paths: list[Path], base_path: str | Path) -> None:
     """Remove fragment files and empty app directories after a successful merge/flush."""
     base = Path(base_path)
     app_dirs: set[Path] = set()
+
     for path in paths:
         path = Path(path)
         if path.is_file():
             path.unlink(missing_ok=True)
+
         app_dirs.add(path.parent)
 
     for app_dir in app_dirs:
@@ -187,7 +189,6 @@ def flush_batch(
             return False
 
     did_publish = False
-
     if store is not None:
         if pending or publish_if_empty:
             store.publish_merge_bundle(base, merged_path)
@@ -281,6 +282,7 @@ def reconcile_remote_workspace(
     hub_dir = base / ".hub_pull"
     if hub_dir.exists():
         shutil.rmtree(hub_dir, ignore_errors=True)
+
     hub_dir.mkdir(parents=True, exist_ok=True)
     hub_info = hub_dir / "steam_apps_info.db"
     hub_ckpt = hub_dir / "checkpoint.json"
@@ -298,7 +300,7 @@ def reconcile_remote_workspace(
     prefer: Literal["local", "hub"]
 
     if extra and not missing_frags:
-        # Local strictly ahead and fragments cover every extra appid.
+        # local strictly ahead and fragments cover every extra appid
         prefer = "local"
         print(
             f"Reconcile: prefer local "
@@ -427,9 +429,9 @@ def should_continue_after_merge(
     merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
 ) -> bool:
     """After a mid-run merge, only continue if leftover time is consequential."""
-    rem = remaining_minutes(start_time, max_minutes)
+    remaining = remaining_minutes(start_time, max_minutes)
 
-    if rem is None:
+    if remaining is None:
         return True
 
-    return rem >= max(continue_threshold_minutes, merge_reserve_minutes)
+    return remaining >= max(continue_threshold_minutes, merge_reserve_minutes)
