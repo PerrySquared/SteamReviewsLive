@@ -377,9 +377,13 @@ def main(argv: list[str] | None = None) -> int:
         output,
         replace_output=not args.keep_output,
     )
+    input_rev = stats.get("input_reviews", 0)
+    input_mib = stats.get("input_bytes", 0) / (1024 * 1024)
     print(
         "done: "
         f"fragments={stats['fragments']} "
+        f"input_reviews={input_rev} "
+        f"input_MiB={input_mib:.1f} "
         f"changes authors={stats.get('authors', 0)} "
         f"games={stats.get('games', 0)} "
         f"reviews={stats.get('reviews', 0)} "

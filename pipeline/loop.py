@@ -1,4 +1,12 @@
-"""Core crawl loop: iterate apps and gather reviews for one app."""
+"""Core crawl loop: iterate apps and gather reviews for one app.
+
+Remote (batch) mode accumulates fragments locally and publishes only when:
+
+* pending fragment size exceeds 5 GiB, or
+* the pipeline exits safely (drain or crawl budget reserved for merge).
+
+Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
+"""
 
 from __future__ import annotations
 
@@ -15,6 +23,17 @@ from db.info_models import InfoDatabase, RecentEntry, RunData
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
+from pipeline.batch_store import (
+    DEFAULT_CONTINUE_THRESHOLD_MINUTES,
+    DEFAULT_MERGE_RESERVE_MINUTES,
+    crawl_budget_allows_another_app,
+    flush_batch,
+    list_pending_fragments,
+    pending_exceeds_batch_limit,
+    reconcile_remote_workspace,
+    should_continue_after_merge,
+    total_pending_fragment_bytes,
+)
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
 from pipeline.hf_store import HfStore
 from pipeline.queue import MinPriority, get_filtered_appids
@@ -58,6 +77,8 @@ async def iterate_over_apps(
     max_minutes: int | None = None,
     hf_repo: str | None = None,
     log_max_lines: int | None = None,
+    merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
+    continue_threshold_minutes: float = DEFAULT_CONTINUE_THRESHOLD_MINUTES,
 ) -> str:
     start_time = datetime.now(UTC)
     store: HfStore | None = None
@@ -71,11 +92,14 @@ async def iterate_over_apps(
         store = HfStore(hf_repo)
         print(f"HF auth mode: {store.auth_mode_hint()}", flush=True)
         store.ensure_repo()
-        # clean slate before pull: drop local fragments, info.db, checkpoint
-        # so Hub downloads are not mixed with leftover local state
-        discard_all_local_fragments(base_path)
-        store.pull_workspace(base_path)
-
+        # prefer local when it is strictly ahead and fragments match; else Hub
+        reconcile_remote_workspace(
+            store,
+            base_path,
+            min_priority=min_priority,
+            until_timestamp=until_timestamp_global,
+            workspace=workspace,
+        )
     if clear_recent_entries:
         cleared = clear_recent_entries_for_apps(
             base_path,
@@ -110,6 +134,21 @@ async def iterate_over_apps(
     budget_hit = False
     for appid in appid_list:
         try:
+            # reserve tail of the slice for merge; do not start an app we cannot finish + merge
+            if not crawl_budget_allows_another_app(
+                start_time,
+                max_minutes,
+                merge_reserve_minutes=merge_reserve_minutes,
+            ):
+                print(
+                    f"Crawl budget reserve hit "
+                    f"(merge_reserve={merge_reserve_minutes} min); "
+                    f"stopping before appid={appid}",
+                    flush=True,
+                )
+                budget_hit = True
+                break
+
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
             discard_abandoned_fragment(appid, base_path)
 
@@ -124,7 +163,7 @@ async def iterate_over_apps(
 
             if not result.trusted:
                 # drop partial/aborted fragments so local mode does not keep
-                # orphans; remote start is also wipe-all, but same path is fine
+                # orphans; remote start also reconciles, but same path is fine
                 discard_fragment_tree(appid, base_path)
                 continue
 
@@ -157,21 +196,61 @@ async def iterate_over_apps(
                 workspace=workspace,
             )
 
-            # remote: atomic commit (fragment optional). local: keep fragment
-            if store is not None:
-                fragment = result.fragment_path
-                if fragment is not None and not fragment.is_file():
+            # keep fragment; flush batch when size limit hit (local merge or remote publish)
+            if result.fragment_path is not None:
+                if not result.fragment_path.is_file():
                     raise RuntimeError(
                         f"trusted run missing fragment file (appid={appid})"
                     )
-                # publish failure after retries: raise. Next job clean-pulls Hub
-                store.publish_app_bundle(base_path, appid, fragment)
-                if fragment is not None:
-                    discard_fragment_tree(appid, base_path)
+
+                pending_giB = total_pending_fragment_bytes(base_path) / (1024**3)
+
+                print(
+                    f"appid={appid} fragment kept (pending≈{pending_giB:.2f} GiB)",
+                    flush=True,
+                )
+
+                if pending_exceeds_batch_limit(base_path):
+                    print(
+                        "Pending fragments exceed batch limit; flushing batch…",
+                        flush=True,
+                    )
+                    flush_batch(base_path, store=store)
+
+                    if not should_continue_after_merge(
+                        start_time,
+                        max_minutes,
+                        continue_threshold_minutes=continue_threshold_minutes,
+                        merge_reserve_minutes=merge_reserve_minutes,
+                    ):
+                        print(
+                            "After merge, remaining budget below continue threshold; "
+                            "ending slice",
+                            flush=True,
+                        )
+                        budget_hit = True
+                        break
 
         except RunBudgetExceeded:
             budget_hit = True
             break
+
+    # safe exit: residual merge; remote always flushes so Hub sees final checkpoint/info
+    pending = list_pending_fragments(base_path)
+    if pending:
+        print(
+            f"Safe exit: flushing {len(pending)} pending fragment(s) "
+            f"({total_pending_fragment_bytes(base_path) / (1024**3):.2f} GiB)…",
+            flush=True,
+        )
+        flush_batch(base_path, store=store)
+
+    elif store is not None:
+        print(
+            "Safe exit: publishing info + checkpoint…",
+            flush=True,
+        )
+        flush_batch(base_path, store=store, publish_if_empty=True)
 
     return "runtime_budget_exceeded" if budget_hit else "drained"
 
@@ -260,7 +339,7 @@ def discard_fragment_tree(appid: int, base_path: str | Path) -> None:
 
 
 def discard_all_local_fragments(base_path: str | Path) -> None:
-    """Remove any leftover db/apps/* fragments (fresh GHA has none)."""
+    """Remove any leftover db/apps/* fragments."""
     apps_root = Path(base_path) / "db" / "apps"
 
     if not apps_root.is_dir():

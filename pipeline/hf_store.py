@@ -14,9 +14,10 @@ Auth:
 Hub layout (dataset repo):
     info/steam_apps_info.db
     checkpoints/checkpoint.json
-    apps/<appid>/<YYYYMMDDTHHMMSSZ>.db
+    merged/<YYYYMMDDTHHMMSSZ>.db   # batch merges (batch mode)
+    apps/<appid>/<YYYYMMDDTHHMMSSZ>.db  # legacy per-app (optional)
 
-Publishes that finish an app use a single ``create_commit`` (fragment +
+Batch mode publishes with a single ``create_commit`` (optional merged db +
 checkpoint + info.db) so the Hub either accepts the whole bundle or none of
 it. Retries apply to that commit as a unit.
 """
@@ -181,8 +182,9 @@ class HfStore:
         appid: int,
         fragment_path: Path | None = None,
     ) -> None:
-        """One atomic commit for a finished app: checkpoint + info.db, and
-        fragment when there was something to store.
+        """Legacy per-app publish (unused by batch mode). Kept for compatibility.
+
+        Prefer ``publish_merge_bundle`` for remote batch accumulation.
         """
         base = Path(base_path)
         info_local = base / "db" / "info" / "steam_apps_info.db"
@@ -199,6 +201,44 @@ class HfStore:
             msg = f"appid={appid} fragment={fragment_path.name} + checkpoint + info.db"
         else:
             msg = f"appid={appid} checkpoint + info.db (no new reviews)"
+
+        self.commit_paths(files, commit_message=msg)
+
+    def publish_merge_bundle(
+        self,
+        base_path: str | Path,
+        merged_path: Path | None = None,
+    ) -> None:
+        """Atomic commit: checkpoint + info.db, and optional merged reviews DB.
+
+        Hub paths::
+
+            checkpoints/checkpoint.json
+            info/steam_apps_info.db
+            merged/<YYYYMMDDTHHMMSSZ>.db   (when merged_path is set)
+        """
+        base = Path(base_path)
+        info_local = base / "db" / "info" / "steam_apps_info.db"
+        ckpt_local = base / "checkpoints" / "checkpoint.json"
+
+        if not ckpt_local.is_file():
+            raise FileNotFoundError(f"checkpoint missing for publish: {ckpt_local}")
+        if not info_local.is_file():
+            raise FileNotFoundError(f"info.db missing for publish: {info_local}")
+
+        files: list[tuple[Path, str]] = [
+            (ckpt_local, CHECKPOINT_REPO_PATH),
+            (info_local, INFO_DB_REPO_PATH),
+        ]
+
+        if merged_path is not None:
+            merged_path = Path(merged_path)
+            if not merged_path.is_file():
+                raise FileNotFoundError(f"merged db missing: {merged_path}")
+            files.insert(0, (merged_path, f"merged/{merged_path.name}"))
+            msg = f"batch merge={merged_path.name} + checkpoint + info.db"
+        else:
+            msg = "checkpoint + info.db (no pending fragments)"
 
         self.commit_paths(files, commit_message=msg)
 

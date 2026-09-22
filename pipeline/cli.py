@@ -117,6 +117,24 @@ def main(argv: list[str] | None = None) -> int:
             "crawler/logs/<appid>.log (default: keep full run log)."
         ),
     )
+    parser.add_argument(
+        "--merge-reserve-minutes",
+        type=float,
+        default=15.0,
+        help=(
+            "Stop starting new apps this many minutes before max-minutes "
+            "so residual merge can finish (default: 15)."
+        ),
+    )
+    parser.add_argument(
+        "--continue-threshold-minutes",
+        type=float,
+        default=60.0,
+        help=(
+            "After a mid-run batch merge, only keep crawling if at least this "
+            "many minutes of budget remain (default: 60)."
+        ),
+    )
 
     args = parser.parse_args(argv)
 
@@ -134,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_minutes=args.max_minutes,
                 hf_repo=args.hf_repo,
                 log_max_lines=args.log_max_lines,
+                merge_reserve_minutes=args.merge_reserve_minutes,
+                continue_threshold_minutes=args.continue_threshold_minutes,
             )
         )
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
