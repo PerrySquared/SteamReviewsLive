@@ -103,7 +103,7 @@ def merge_pending_fragments(base_path: str | Path) -> Path | None:
 
 
 def delete_fragment_paths(paths: list[Path], base_path: str | Path) -> None:
-    """Remove fragment files and empty app directories after a successful publish."""
+    """Remove fragment files and empty app directories after a successful merge/flush."""
     base = Path(base_path)
     app_dirs: set[Path] = set()
     for path in paths:
@@ -190,11 +190,7 @@ def flush_batch(
 
     if store is not None:
         if pending or publish_if_empty:
-            try:
-                store.publish_merge_bundle(base, merged_path)
-            except Exception:
-                # Keep fragments and merge file for retry / local continue.
-                raise
+            store.publish_merge_bundle(base, merged_path)
             did_publish = True
         else:
             return False
@@ -310,6 +306,28 @@ def reconcile_remote_workspace(
             f"pending_fragment_apps={len(frag_appids)})",
             flush=True,
         )
+        # drop stray fragments for apps already complete on Hub (already published)
+        orphan_hub = frag_appids & hub_completed
+        if orphan_hub:
+            print(
+                f"Reconcile: discarding orphan fragments already on Hub "
+                f"appids={sorted(orphan_hub)}",
+                flush=True,
+            )
+
+            for appid in orphan_hub:
+                app_dir = base / "db" / "apps" / str(appid)
+                if not app_dir.is_dir():
+                    continue
+
+                for path in app_dir.glob("*"):
+                    if path.is_file():
+                        path.unlink(missing_ok=True)
+
+                try:
+                    app_dir.rmdir()
+                except OSError:
+                    pass
 
     elif not extra and local_completed == hub_completed:
         prefer = "hub"
@@ -362,29 +380,14 @@ def reconcile_remote_workspace(
             shutil.copy2(hub_ckpt, ckpt_local)
         else:
             ckpt_local.unlink(missing_ok=True)
-        # Normalize checkpoint fields for this run.
-        read_checkpoint(
-            base,
-            min_priority=min_priority,
-            until_timestamp=until_timestamp,
-            workspace=workspace,
-        )
-    else:
-        # Keep local info + checkpoint; still normalize workspace fields.
-        if ckpt_local.is_file():
-            read_checkpoint(
-                base,
-                min_priority=min_priority,
-                until_timestamp=until_timestamp,
-                workspace=workspace,
-            )
-        else:
-            read_checkpoint(
-                base,
-                min_priority=min_priority,
-                until_timestamp=until_timestamp,
-                workspace=workspace,
-            )
+
+    # Normalize checkpoint fields for this run (Hub copy or kept local).
+    read_checkpoint(
+        base,
+        min_priority=min_priority,
+        until_timestamp=until_timestamp,
+        workspace=workspace,
+    )
 
     shutil.rmtree(hub_dir, ignore_errors=True)
 
