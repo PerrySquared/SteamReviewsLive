@@ -15,3 +15,9 @@ wheels/
 
 # logs
 *.log
+
+# tests
+tests/
+
+# checkpoints
+checkpoints/
