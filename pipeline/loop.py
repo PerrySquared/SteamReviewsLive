@@ -245,7 +245,51 @@ async def iterate_over_apps(
         logger.info("safe exit: publishing info + checkpoint")
         flush_batch(base_path, store=store, publish_if_empty=True)
 
+    # full iteration finished: completed_appids is only in-pass progress, not lifetime.
+    # clear, so the next initial/update run can revisit apps; unpushed work from a
+    # budget stop keeps completed_appids for continue_from_checkpoint
+    if not budget_hit:
+        _clear_completed_appids_after_successful_iteration(
+            base_path,
+            min_priority=min_priority,
+            until_timestamp=until_timestamp_global,
+            workspace=workspace,
+            store=store,
+        )
+
     return "runtime_budget_exceeded" if budget_hit else "drained"
+
+
+def _clear_completed_appids_after_successful_iteration(
+    base_path: str | Path,
+    *,
+    min_priority: MinPriority,
+    until_timestamp: int | None,
+    workspace: Literal["local", "remote"],
+    store: HfStore | None,
+) -> None:
+    """reset in-pass progress after a drained run; publish empty completed to Hub when remote"""
+    checkpoint = read_checkpoint(
+        base_path,
+        min_priority=min_priority,
+        until_timestamp=until_timestamp,
+        workspace=workspace,
+    )
+    if (
+        not checkpoint.get("completed_appids")
+        and checkpoint.get("last_completed_appid") is None
+    ):
+        return
+
+    checkpoint["completed_appids"] = []
+    checkpoint["last_completed_appid"] = None
+    checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+    _persist_checkpoint(checkpoint, base_path)
+    logger.info("iteration drained: cleared completed_appids for next run")
+
+    if store is not None:
+        logger.info("publishing cleared checkpoint to Hub")
+        flush_batch(base_path, store=store, publish_if_empty=True)
 
 
 async def gather_reviews_for_one_app(
