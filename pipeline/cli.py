@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import sys
+import logging
 from pathlib import Path
 
 from pipeline import BASE_PATH
 from pipeline.loop import iterate_over_apps
 from pipeline.queue import MinPriority, parse_min_priority
+from runlog.config import finalize_logging, setup_logging
 
 
 def _parse_cli_min_priority(value: str) -> MinPriority:
@@ -109,15 +110,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--log-max-lines",
-        type=int,
-        default=None,
-        help=(
-            "After each app crawl, keep the first 100 and last N lines of "
-            "crawler/logs/<appid>.log (default: keep full run log)."
-        ),
-    )
-    parser.add_argument(
         "--merge-reserve-minutes",
         type=float,
         default=15.0,
@@ -135,9 +127,18 @@ def main(argv: list[str] | None = None) -> int:
             "many minutes of budget remain (default: 60)."
         ),
     )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="logging level for stderr (default: INFO).",
+    )
 
     args = parser.parse_args(argv)
+    setup_logging(args.log_level, base_path=args.base_path)
 
+    status = "error"
+    clean = False
     try:
         status = asyncio.run(
             iterate_over_apps(
@@ -151,14 +152,23 @@ def main(argv: list[str] | None = None) -> int:
                 set_appid_list=args.appids,
                 max_minutes=args.max_minutes,
                 hf_repo=args.hf_repo,
-                log_max_lines=args.log_max_lines,
                 merge_reserve_minutes=args.merge_reserve_minutes,
                 continue_threshold_minutes=args.continue_threshold_minutes,
             )
         )
+        # clean = queue fully drained with no budget stop or hard error
+        clean = status == "drained"
+    except (KeyboardInterrupt, SystemExit):
+        logging.getLogger(__name__).warning("pipeline interrupted")
+        clean = False
+        raise
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
-        print(f"error: {exc}", file=sys.stderr, flush=True)
+        logging.getLogger(__name__).error("%s", exc)
+        clean = False
         return 1
+    finally:
+        finalize_logging(clean=clean)
+
     if status == "runtime_budget_exceeded":
         return 2
 

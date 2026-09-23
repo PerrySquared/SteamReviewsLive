@@ -10,6 +10,7 @@ Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +38,8 @@ from pipeline.batch_store import (
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
 from pipeline.hf_store import HfStore
 from pipeline.queue import MinPriority, get_filtered_appids
+
+logger = logging.getLogger(__name__)
 
 AMOUNT_OF_STORED_REVIEWS = 5
 TRUSTED_FINISH_REASONS = frozenset(
@@ -76,7 +79,6 @@ async def iterate_over_apps(
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
-    log_max_lines: int | None = None,
     merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
     continue_threshold_minutes: float = DEFAULT_CONTINUE_THRESHOLD_MINUTES,
 ) -> str:
@@ -90,7 +92,7 @@ async def iterate_over_apps(
             )
 
         store = HfStore(hf_repo)
-        print(f"HF auth mode: {store.auth_mode_hint()}", flush=True)
+        logger.info("HF auth mode: %s", store.auth_mode_hint())
         store.ensure_repo()
         # prefer local when it is strictly ahead and fragments match; else Hub
         reconcile_remote_workspace(
@@ -106,10 +108,7 @@ async def iterate_over_apps(
             base_path,
             appids=set_appid_list,
         )
-        print(
-            f"Warning: cleared {cleared} recent_entries.",
-            flush=True,
-        )
+        logger.warning("cleared %s recent_entries", cleared)
 
     checkpoint = read_checkpoint(
         base_path,
@@ -141,11 +140,11 @@ async def iterate_over_apps(
                 max_minutes,
                 merge_reserve_minutes=merge_reserve_minutes,
             ):
-                print(
-                    f"Crawl budget reserve hit "
-                    f"(merge_reserve={merge_reserve_minutes} min); "
-                    f"stopping before appid={appid}",
-                    flush=True,
+                logger.info(
+                    "crawl budget reserve hit (merge_reserve=%s min); "
+                    "stopping before appid=%s",
+                    merge_reserve_minutes,
+                    appid,
                 )
                 budget_hit = True
                 break
@@ -159,7 +158,6 @@ async def iterate_over_apps(
                 until_timestamp_global,
                 start_time,
                 max_minutes,
-                log_max_lines=log_max_lines,
             )
 
             if not result.trusted:
@@ -206,16 +204,14 @@ async def iterate_over_apps(
 
                 pending_giB = total_pending_fragment_bytes(base_path) / (1024**3)
 
-                print(
-                    f"appid={appid} fragment kept (pending≈{pending_giB:.2f} GiB)",
-                    flush=True,
+                logger.info(
+                    "appid=%s fragment kept (pending≈%.2f GiB)",
+                    appid,
+                    pending_giB,
                 )
 
                 if pending_exceeds_batch_limit(base_path):
-                    print(
-                        "Pending fragments exceed batch limit; flushing batch…",
-                        flush=True,
-                    )
+                    logger.info("pending fragments exceed batch limit; flushing batch")
                     flush_batch(base_path, store=store)
 
                     if not should_continue_after_merge(
@@ -224,10 +220,9 @@ async def iterate_over_apps(
                         continue_threshold_minutes=continue_threshold_minutes,
                         merge_reserve_minutes=merge_reserve_minutes,
                     ):
-                        print(
-                            "After merge, remaining budget below continue threshold; "
-                            "ending slice",
-                            flush=True,
+                        logger.info(
+                            "after merge, remaining budget below continue threshold; "
+                            "ending slice"
                         )
                         budget_hit = True
                         break
@@ -239,18 +234,15 @@ async def iterate_over_apps(
     # safe exit: residual merge; remote always flushes so Hub sees final checkpoint/info
     pending = list_pending_fragments(base_path)
     if pending:
-        print(
-            f"Safe exit: flushing {len(pending)} pending fragment(s) "
-            f"({total_pending_fragment_bytes(base_path) / (1024**3):.2f} GiB)…",
-            flush=True,
+        logger.info(
+            "safe exit: flushing %s pending fragment(s) (%.2f GiB)",
+            len(pending),
+            total_pending_fragment_bytes(base_path) / (1024**3),
         )
         flush_batch(base_path, store=store)
 
     elif store is not None:
-        print(
-            "Safe exit: publishing info + checkpoint…",
-            flush=True,
-        )
+        logger.info("safe exit: publishing info + checkpoint")
         flush_batch(base_path, store=store, publish_if_empty=True)
 
     return "runtime_budget_exceeded" if budget_hit else "drained"
@@ -262,7 +254,6 @@ async def gather_reviews_for_one_app(
     until_timestamp_global: int | None,
     start_time: datetime,
     max_minutes: int | None,
-    log_max_lines: int | None = None,
 ) -> GatherResult:
     """Crawl reviews into a local fragment."""
     recent_reviews: list[dict] = []
@@ -280,7 +271,7 @@ async def gather_reviews_for_one_app(
 
     async with (
         Writer(appid, base_path) as writer,
-        ReviewsCrawler(log_max_lines=log_max_lines) as crawler,
+        ReviewsCrawler() as crawler,
     ):
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
@@ -480,6 +471,6 @@ def handle_runtime_limits(
 
     time_elapsed = datetime.now(UTC) - start_time
     if time_elapsed > timedelta(minutes=max_minutes):
-        print(f"appid={appid}. Scheduled restart. Exiting...")
+        logger.info("appid=%s scheduled restart; exiting", appid)
         discard_abandoned_fragment(appid, base_path)
         raise RunBudgetExceeded()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import random
 import sys
 import time
@@ -21,6 +22,8 @@ from steam.client import SteamClient
 from steam.enums import EResult
 
 from db.info_models import InfoDatabase
+
+logger = logging.getLogger(__name__)
 
 
 class InfoFetcher:
@@ -40,7 +43,7 @@ class InfoFetcher:
 
     @staticmethod
     def _log(msg: str) -> None:
-        print(msg, file=sys.stderr, flush=True)
+        logger.info("%s", msg)
 
     def login_anonymous(self, client: SteamClient, max_attempts: int = 5) -> bool:
         for attempt in range(1, max_attempts + 1):

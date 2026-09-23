@@ -23,14 +23,16 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import logging
 import sqlite3
-import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from tqdm import tqdm
 
 from db.reviews_models import Model
+
+logger = logging.getLogger(__name__)
 
 # Table, conflict target, columns copied from the attached DB.
 # reactions omits autoincrement ``id``.
@@ -254,7 +256,7 @@ def merge_fragments(
         raise FileNotFoundError("no fragment databases found to merge")
 
     if show_progress:
-        print("Scanning fragments for progress totals…", flush=True)
+        logger.info("scanning fragments for progress totals")
     planned = plan_fragments(paths)
     total_reviews = sum(n for _, n, _ in planned)
     total_bytes = sum(sz for _, _, sz in planned)
@@ -361,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Upsert into an existing --output instead of recreating it",
     )
     args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
     base = args.base_path.resolve()
     output = args.output.resolve()
@@ -368,30 +375,34 @@ def main(argv: list[str] | None = None) -> int:
 
     fragments = discover_fragments(base, appids=appids)
     if not fragments:
-        print(f"No fragments under {base / 'db' / 'apps'}", file=sys.stderr)
+        logger.error("no fragments under %s", base / "db" / "apps")
         return 1
 
-    print(f"Found {len(fragments)} fragment(s) under {base / 'db' / 'apps'}", flush=True)
+    logger.info("found %s fragment(s) under %s", len(fragments), base / "db" / "apps")
+
     stats = merge_fragments(
         fragments,
         output,
         replace_output=not args.keep_output,
     )
+
     input_rev = stats.get("input_reviews", 0)
     input_mib = stats.get("input_bytes", 0) / (1024 * 1024)
-    print(
-        "done: "
-        f"fragments={stats['fragments']} "
-        f"input_reviews={input_rev} "
-        f"input_MiB={input_mib:.1f} "
-        f"changes authors={stats.get('authors', 0)} "
-        f"games={stats.get('games', 0)} "
-        f"reviews={stats.get('reviews', 0)} "
-        f"hardwares={stats.get('hardwares', 0)} "
-        f"reactions={stats.get('reactions', 0)} "
-        f"-> {output}",
-        flush=True,
+
+    logger.info(
+        "done: fragments=%s input_reviews=%s input_MiB=%.1f "
+        "changes authors=%s games=%s reviews=%s hardwares=%s reactions=%s -> %s",
+        stats["fragments"],
+        input_rev,
+        input_mib,
+        stats.get("authors", 0),
+        stats.get("games", 0),
+        stats.get("reviews", 0),
+        stats.get("hardwares", 0),
+        stats.get("reactions", 0),
+        output,
     )
+
     return 0
 
 

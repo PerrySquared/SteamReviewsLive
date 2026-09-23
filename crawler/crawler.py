@@ -12,7 +12,7 @@ from typing import ClassVar, Self
 
 import aiohttp
 
-from crawler.crawler_logger import CrawlerLogger
+logger = logging.getLogger(__name__)
 
 
 class ReviewsCrawler:
@@ -42,12 +42,9 @@ class ReviewsCrawler:
         *,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
-        logger: CrawlerLogger | None = None,
-        log_max_lines: int | None = None,
     ) -> None:
         self._merged_headers = {"User-Agent": self.USER_AGENT, **(headers or {})}
         self._timeout = timeout or self.TIMEOUT
-        self._log = logger or CrawlerLogger(max_lines=log_max_lines)
         self.session: aiohttp.ClientSession | None = None
         # Filled during fetch_app_reviews; read by the pipeline after the generator ends
         self.reviews_counted: int = 0
@@ -57,14 +54,14 @@ class ReviewsCrawler:
     async def close(self) -> None:
         if self.session is not None and not self.session.closed:
             await self.session.close()
-            self._log.session_closed()
+            logger.debug("session closed")
 
     async def __aenter__(self) -> Self:
         self.session = aiohttp.ClientSession(
             headers=self._merged_headers,
             timeout=self._timeout,
         )
-        self._log.session_opened(self.USER_AGENT)
+        logger.debug("session opened UA=%s", self.USER_AGENT)
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -84,10 +81,8 @@ class ReviewsCrawler:
         self.steam_reviews_total = None
         self.finish_reason = None
 
-        # pass app_id to write into .log of the same name
-        self._log.setup_app_file(app_id)
-
-        self._log.crawl_started(
+        logger.info(
+            "crawl start app_id=%s filter=%s language=%s purchase_type=%s",
             app_id,
             parameters.get("filter"),
             parameters.get("language"),
@@ -97,7 +92,7 @@ class ReviewsCrawler:
         try:
             while True:
                 current_cursor = parameters["cursor"]
-                self._log.page_fetch(app_id, current_cursor)
+                logger.debug("fetch page app_id=%s cursor=%s", app_id, current_cursor)
 
                 # reviews_total only appears on the first page; capture once
                 need_summary = self.steam_reviews_total is None
@@ -158,7 +153,9 @@ class ReviewsCrawler:
 
                 remaining_delay = max(0.0, next_delay - processing_lasted)
 
-                self._log.page_saved(
+                logger.info(
+                    "page saved app_id=%s page=%d count=%d total=%d "
+                    "cursor=%s -> %s fetch=%.2fs process=%.2fs delay=%.2fs sleep=%.2fs",
                     app_id,
                     pages,
                     len(reviews_page),
@@ -166,29 +163,26 @@ class ReviewsCrawler:
                     current_cursor,
                     new_cursor,
                     fetch_lasted,
-                    next_delay,
                     processing_lasted,
+                    next_delay,
                     remaining_delay,
                 )
 
                 if reached_until_date:
                     self.finish_reason = "frontier_reached"
-                    self._log.crawl_finished(
-                        app_id, "until_timestamp", pages, self.reviews_counted
+                    logger.info(
+                        "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
+                        app_id,
+                        "until_timestamp",
+                        pages,
+                        self.reviews_counted,
                     )
                     break
 
                 await asyncio.sleep(remaining_delay)
         finally:
-            # trusted -> delete log; aborted / incomplete -> keep (trimmed)
-            if self.finish_reason in {
-                "exhausted_page",
-                "exhausted_cursor",
-                "frontier_reached",
-            }:
-                self._log.discard_app_log()
-            else:
-                self._log.trim_log_file()
+            # run log lifecycle is owned by runlog.finalize_logging
+            pass
 
     def check_terminal_conditions(
         self,
@@ -203,7 +197,13 @@ class ReviewsCrawler:
         # None from _fetch_single_page -> same soft abort as cursor stuck/loop
         if fetched is None:
             self.finish_reason = "aborted"
-            self._log.crawl_aborted(app_id, "none_fetch", pages, total_reviews)
+            logger.warning(
+                "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
+                app_id,
+                "none_fetch",
+                pages,
+                total_reviews,
+            )
             return True
 
         reviews_page, new_cursor, _summary = fetched
@@ -217,22 +217,46 @@ class ReviewsCrawler:
                 return False
 
             self.finish_reason = "exhausted_page"
-            self._log.crawl_finished(app_id, "empty_page", pages, total_reviews)
+            logger.info(
+                "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
+                app_id,
+                "empty_page",
+                pages,
+                total_reviews,
+            )
             return True
 
         if not new_cursor:
             self.finish_reason = "exhausted_cursor"
-            self._log.crawl_finished(app_id, "missing_cursor", pages, total_reviews)
+            logger.info(
+                "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
+                app_id,
+                "missing_cursor",
+                pages,
+                total_reviews,
+            )
             return True
 
         if new_cursor == current_cursor:
             self.finish_reason = "aborted"
-            self._log.crawl_aborted(app_id, "cursor_stuck", pages, total_reviews)
+            logger.warning(
+                "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
+                app_id,
+                "cursor_stuck",
+                pages,
+                total_reviews,
+            )
             return True
 
         if new_cursor in seen_cursors:
             self.finish_reason = "aborted"
-            self._log.crawl_aborted(app_id, "cursor_loop", pages, total_reviews)
+            logger.warning(
+                "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
+                app_id,
+                "cursor_loop",
+                pages,
+                total_reviews,
+            )
             return True
 
         return False
@@ -291,7 +315,12 @@ class ReviewsCrawler:
                         data = await response.json()
                         if data.get("success") == 1:
                             if attempt > 1:
-                                self._log.recovered(app_id, cursor, attempt)
+                                logger.info(
+                                    "request recovered app_id=%s cursor=%s after attempt=%d",
+                                    app_id,
+                                    cursor,
+                                    attempt,
+                                )
 
                             summary = None
                             if include_summary:
@@ -307,12 +336,23 @@ class ReviewsCrawler:
 
                         # retry delay for malformed successful responses
                         wait_time = self.BASE_DELAY
-                        self._log.api_logical_failure(
-                            app_id, cursor, attempt, data.get("success"), wait_time
+                        logger.warning(
+                            "api logical failure app_id=%s cursor=%s attempt=%d "
+                            "success=%r sleep=%.1fs",
+                            app_id,
+                            cursor,
+                            attempt,
+                            data.get("success"),
+                            wait_time,
                         )
                     else:
-                        self._log.http_retry(
-                            app_id, cursor, attempt, response.status, wait_time
+                        logger.warning(
+                            "http retry app_id=%s cursor=%s attempt=%d status=%d sleep=%.1fs",
+                            app_id,
+                            cursor,
+                            attempt,
+                            response.status,
+                            wait_time,
                         )
 
                     await response.release()
@@ -321,10 +361,23 @@ class ReviewsCrawler:
                 wait_time = self._get_wait_time(
                     exc, attempt, self.BASE_DELAY, self.MAX_DELAY
                 )
-                self._log.request_error(app_id, cursor, attempt, exc, wait_time)
+                logger.warning(
+                    "request error app_id=%s cursor=%s attempt=%d %s: %s sleep=%.1fs",
+                    app_id,
+                    cursor,
+                    attempt,
+                    type(exc).__name__,
+                    exc,
+                    wait_time,
+                )
 
             if attempt >= self.MAX_ATTEMPTS:
-                self._log.page_giving_up(app_id, cursor, self.MAX_ATTEMPTS)
+                logger.error(
+                    "page giving up app_id=%s cursor=%s attempts=%d",
+                    app_id,
+                    cursor,
+                    self.MAX_ATTEMPTS,
+                )
                 return None
 
             await asyncio.sleep(wait_time)

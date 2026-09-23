@@ -24,6 +24,7 @@ it. Retries apply to that commit as a unit.
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import time
@@ -39,6 +40,8 @@ CHECKPOINT_REPO_PATH = "checkpoints/checkpoint.json"
 DEFAULT_COMMIT_ATTEMPTS = 5
 DEFAULT_COMMIT_BASE_DELAY = 2.0
 DEFAULT_COMMIT_MAX_DELAY = 60.0
+
+logger = logging.getLogger(__name__)
 
 
 class HfStore:
@@ -139,10 +142,10 @@ class HfStore:
                 )
 
                 if attempt > 1:
-                    print(
-                        f"HF commit ok after retry attempt={attempt} "
-                        f"msg={commit_message!r}",
-                        flush=True,
+                    logger.info(
+                        "HF commit ok after retry attempt=%s msg=%r",
+                        attempt,
+                        commit_message,
                     )
 
                 return
@@ -159,18 +162,22 @@ class HfStore:
                     DEFAULT_COMMIT_BASE_DELAY * (2 ** (attempt - 1)),
                 ) + random.uniform(0, 1)
 
-                print(
-                    f"Warning: HF commit failed attempt={attempt}/{attempts} "
-                    f"wait={wait:.1f}s msg={commit_message!r} err={exc}",
-                    flush=True,
+                logger.warning(
+                    "HF commit failed attempt=%s/%s wait=%.1fs msg=%r err=%s",
+                    attempt,
+                    attempts,
+                    wait,
+                    commit_message,
+                    exc,
                 )
 
                 time.sleep(wait)
 
-        print(
-            f"Error: HF commit gave up after {attempts} attempts "
-            f"msg={commit_message!r} err={last_exc}",
-            flush=True,
+        logger.error(
+            "HF commit gave up after %s attempts msg=%r err=%s",
+            attempts,
+            commit_message,
+            last_exc,
         )
 
         assert last_exc is not None

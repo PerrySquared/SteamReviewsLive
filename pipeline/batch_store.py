@@ -18,6 +18,7 @@ Hub layout addition::
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 from datetime import UTC, datetime
@@ -32,6 +33,8 @@ from pipeline.hf_store import (
     HfStore,
 )
 from pipeline.queue import MinPriority
+
+logger = logging.getLogger(__name__)
 
 # Default 5 GiB; override for tests: FRAGMENT_BATCH_BYTES=1048576
 FRAGMENT_BATCH_BYTES = int(os.environ.get("FRAGMENT_BATCH_BYTES", str(5 * 1024**3)))
@@ -65,11 +68,11 @@ def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
 
 
 def _merged_output_path(base_path: str | Path) -> Path:
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     out_dir = Path(base_path) / "db" / MERGED_DIR_NAME
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    return out_dir / f"{timestamp}.db"
+    return out_dir / f"{ts}.db"
 
 
 def merge_pending_fragments(base_path: str | Path) -> Path | None:
@@ -85,18 +88,19 @@ def merge_pending_fragments(base_path: str | Path) -> Path | None:
         return None
 
     output = _merged_output_path(base)
-    print(
-        f"Merging {len(paths)} fragment(s) "
-        f"({total_pending_fragment_bytes(base) / (1024**3):.2f} GiB) -> {output}",
-        flush=True,
+    logger.info(
+        "merging %s fragment(s) (%.2f GiB) -> %s",
+        len(paths),
+        total_pending_fragment_bytes(base) / (1024**3),
+        output,
     )
 
     stats = merge_fragments(paths, output, replace_output=True, show_progress=True)
-    print(
-        f"Merge done: fragments={stats.get('fragments', 0)} "
-        f"input_reviews={stats.get('input_reviews', 0)} "
-        f"-> {output}",
-        flush=True,
+    logger.info(
+        "merge done: fragments=%s input_reviews=%s -> %s",
+        stats.get("fragments", 0),
+        stats.get("input_reviews", 0),
+        output,
     )
 
     return output
@@ -111,7 +115,6 @@ def delete_fragment_paths(paths: list[Path], base_path: str | Path) -> None:
         path = Path(path)
         if path.is_file():
             path.unlink(missing_ok=True)
-
         app_dirs.add(path.parent)
 
     for app_dir in app_dirs:
@@ -189,9 +192,15 @@ def flush_batch(
             return False
 
     did_publish = False
+
     if store is not None:
         if pending or publish_if_empty:
-            store.publish_merge_bundle(base, merged_path)
+            try:
+                store.publish_merge_bundle(base, merged_path)
+            except Exception:
+                # Keep fragments and merge file for retry / local continue.
+                logger.info("publish_merge exception")
+                raise
             did_publish = True
         else:
             return False
@@ -210,7 +219,7 @@ def flush_batch(
             pass
 
     elif merged_path is not None:
-        print(f"Local merge kept at {merged_path}", flush=True)
+        logger.info("local merge kept at %s", merged_path)
 
     return bool(pending) or did_publish
 
@@ -282,7 +291,6 @@ def reconcile_remote_workspace(
     hub_dir = base / ".hub_pull"
     if hub_dir.exists():
         shutil.rmtree(hub_dir, ignore_errors=True)
-
     hub_dir.mkdir(parents=True, exist_ok=True)
     hub_info = hub_dir / "steam_apps_info.db"
     hub_ckpt = hub_dir / "checkpoint.json"
@@ -300,32 +308,31 @@ def reconcile_remote_workspace(
     prefer: Literal["local", "hub"]
 
     if extra and not missing_frags:
-        # local strictly ahead and fragments cover every extra appid
+        # Local strictly ahead and fragments cover every extra appid.
         prefer = "local"
-        print(
-            f"Reconcile: prefer local "
-            f"(local_completed={len(local_completed)} hub_completed={len(hub_completed)} "
-            f"pending_fragment_apps={len(frag_appids)})",
-            flush=True,
+        logger.info(
+            "reconcile: prefer local (local_completed=%s hub_completed=%s "
+            "pending_fragment_apps=%s)",
+            len(local_completed),
+            len(hub_completed),
+            len(frag_appids),
         )
-        # drop stray fragments for apps already complete on Hub (already published)
+        # optional: drop local frags for apps already in hub completed (data lives in a
+        # published merge). skipping this is safe; a later flush may re-merge and upsert
         orphan_hub = frag_appids & hub_completed
         if orphan_hub:
-            print(
-                f"Reconcile: discarding orphan fragments already on Hub "
-                f"appids={sorted(orphan_hub)}",
-                flush=True,
+            logger.info(
+                "reconcile: discarding leftover local fragments for hub-completed "
+                "appids=%s (optional; upsert would dedupe on re-merge)",
+                sorted(orphan_hub),
             )
-
             for appid in orphan_hub:
                 app_dir = base / "db" / "apps" / str(appid)
                 if not app_dir.is_dir():
                     continue
-
                 for path in app_dir.glob("*"):
                     if path.is_file():
                         path.unlink(missing_ok=True)
-
                 try:
                     app_dir.rmdir()
                 except OSError:
@@ -334,41 +341,40 @@ def reconcile_remote_workspace(
     elif not extra and local_completed == hub_completed:
         prefer = "hub"
         if frag_appids:
-            print(
-                f"Reconcile: local=hub but orphan fragments for appids="
-                f"{sorted(frag_appids)}; discarding orphans",
-                flush=True,
+            logger.info(
+                "reconcile: local=hub but orphan fragments for appids=%s; discarding",
+                sorted(frag_appids),
             )
             _discard_all_local_fragments(base)
         else:
-            print(
-                f"Reconcile: local=hub (completed={len(hub_completed)}); using Hub copy",
-                flush=True,
+            logger.info(
+                "reconcile: local=hub (completed=%s); using hub copy",
+                len(hub_completed),
             )
 
     elif missing_frags:
         prefer = "hub"
-        print(
-            f"Reconcile: local ahead but missing fragments for appids="
-            f"{sorted(missing_frags)}; prefer Hub and redo open segment",
-            flush=True,
+        logger.warning(
+            "reconcile: local ahead but missing fragments for appids=%s; "
+            "prefer hub and redo open segment",
+            sorted(missing_frags),
         )
         _discard_all_local_fragments(base)
     else:
         # local behind or empty local
         prefer = "hub"
         if frag_appids:
-            print(
-                f"Reconcile: prefer Hub (local behind or empty); "
-                f"discarding local fragments appids={sorted(frag_appids)}",
-                flush=True,
+            logger.info(
+                "reconcile: prefer hub (local behind or empty); "
+                "discarding local fragments appids=%s",
+                sorted(frag_appids),
             )
             _discard_all_local_fragments(base)
         else:
-            print(
-                f"Reconcile: prefer Hub "
-                f"(local_completed={len(local_completed)} hub_completed={len(hub_completed)})",
-                flush=True,
+            logger.info(
+                "reconcile: prefer hub (local_completed=%s hub_completed=%s)",
+                len(local_completed),
+                len(hub_completed),
             )
 
     if prefer == "hub":
@@ -429,9 +435,9 @@ def should_continue_after_merge(
     merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
 ) -> bool:
     """After a mid-run merge, only continue if leftover time is consequential."""
-    remaining = remaining_minutes(start_time, max_minutes)
+    rem = remaining_minutes(start_time, max_minutes)
 
-    if remaining is None:
+    if rem is None:
         return True
 
-    return remaining >= max(continue_threshold_minutes, merge_reserve_minutes)
+    return rem >= max(continue_threshold_minutes, merge_reserve_minutes)
