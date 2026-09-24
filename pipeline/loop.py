@@ -42,9 +42,7 @@ from pipeline.queue import MinPriority, get_filtered_appids
 logger = logging.getLogger(__name__)
 
 AMOUNT_OF_STORED_REVIEWS = 5
-TRUSTED_FINISH_REASONS = frozenset(
-    {"exhausted_page", "exhausted_cursor", "frontier_reached"}
-)
+TRUSTED_FINISH_REASONS = frozenset({"exhausted_page", "exhausted_cursor", "frontier_reached"})
 # abs(counted - expected) > max(FLOOR, REL * expected) -> notable discrepancy
 RUN_COUNT_MARGIN_FLOOR = 10
 RUN_COUNT_MARGIN_REL = 0.001
@@ -87,9 +85,7 @@ async def iterate_over_apps(
 
     if workspace == "remote":
         if not hf_repo:
-            raise ValueError(
-                "workspace='remote' requires hf_repo (CLI: --hf-repo user/dataset-name)"
-            )
+            raise ValueError("workspace='remote' requires hf_repo (CLI: --hf-repo user/dataset-name)")
 
         store = HfStore(hf_repo)
         logger.info("HF auth mode: %s", store.auth_mode_hint())
@@ -145,8 +141,7 @@ async def iterate_over_apps(
                 merge_reserve_minutes=merge_reserve_minutes,
             ):
                 logger.info(
-                    "crawl budget reserve hit (merge_reserve=%s min); "
-                    "stopping before appid=%s",
+                    "crawl budget reserve hit (merge_reserve=%s min); stopping before appid=%s",
                     merge_reserve_minutes,
                     appid,
                 )
@@ -218,10 +213,7 @@ async def iterate_over_apps(
                         continue_threshold_minutes=continue_threshold_minutes,
                         merge_reserve_minutes=merge_reserve_minutes,
                     ):
-                        logger.info(
-                            "after merge, remaining budget below continue threshold; "
-                            "ending slice"
-                        )
+                        logger.info("after merge, remaining budget below continue threshold; ending slice")
                         budget_hit = True
                         break
 
@@ -248,8 +240,7 @@ async def iterate_over_apps(
         if has_unpushed_local_merges(base_path):
             # write finished but Hub upload still pending — not a completed iteration
             logger.warning(
-                "local merge still unpushed after safe exit; "
-                "keeping completed_appids and not marking fully drained"
+                "local merge still unpushed after safe exit; keeping completed_appids and not marking fully drained"
             )
             return "runtime_budget_exceeded"
 
@@ -279,10 +270,7 @@ def _clear_completed_appids_after_successful_iteration(
         until_timestamp=until_timestamp,
         workspace=workspace,
     )
-    if (
-        not checkpoint.get("completed_appids")
-        and checkpoint.get("last_completed_appid") is None
-    ):
+    if not checkpoint.get("completed_appids") and checkpoint.get("last_completed_appid") is None:
         return
 
     checkpoint["completed_appids"] = []
@@ -308,9 +296,7 @@ async def gather_reviews_for_one_app(
 
     recent_reviews: list[dict] = []
     until_timestamp = (
-        until_timestamp_global
-        if until_timestamp_global is not None
-        else get_recent_timestamp(base_path, appid)
+        until_timestamp_global if until_timestamp_global is not None else get_recent_timestamp(base_path, appid)
     )
     at_least_one_write = False
     priority_calculator = PriorityCalculator(appid, base_path)
@@ -466,17 +452,13 @@ def clear_recent_entries_for_apps(
         if appids is None:
             result = session.execute(delete(RecentEntry))
         else:
-            result = session.execute(
-                delete(RecentEntry).where(RecentEntry.appid.in_(appids))
-            )
+            result = session.execute(delete(RecentEntry).where(RecentEntry.appid.in_(appids)))
         session.commit()
 
         return int(cast(CursorResult[Any], result).rowcount or 0)
 
 
-def handle_runtime_limits(
-    start_time: datetime, max_minutes: int | None, appid: int, base_path: str | Path
-):
+def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: int, base_path: str | Path):
     if max_minutes is None:
         return
 

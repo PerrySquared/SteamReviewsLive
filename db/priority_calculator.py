@@ -9,9 +9,7 @@ from db.info_models import App, InfoDatabase
 class PriorityCalculator:
     def __init__(self, appid: int, base_path: str | Path) -> None:
         self.appid = appid
-        self.info_db_path: str | Path = (
-            Path(base_path) / "db" / "info" / "steam_apps_info.db"
-        )
+        self.info_db_path: str | Path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
         self.oldest_entry_timestamp: int | None = None
         self.newest_entry_timestamp: int | None = None
         self.total_reviews = 0
@@ -27,20 +25,12 @@ class PriorityCalculator:
 
             self.total_reviews += 1
             timestamp_created = review.get("timestamp_created")
-            if not isinstance(timestamp_created, int) or isinstance(
-                timestamp_created, bool
-            ):
+            if not isinstance(timestamp_created, int) or isinstance(timestamp_created, bool):
                 continue
 
-            if (
-                self.oldest_entry_timestamp is None
-                or timestamp_created < self.oldest_entry_timestamp
-            ):
+            if self.oldest_entry_timestamp is None or timestamp_created < self.oldest_entry_timestamp:
                 self.oldest_entry_timestamp = timestamp_created
-            if (
-                self.newest_entry_timestamp is None
-                or timestamp_created > self.newest_entry_timestamp
-            ):
+            if self.newest_entry_timestamp is None or timestamp_created > self.newest_entry_timestamp:
                 self.newest_entry_timestamp = timestamp_created
 
     def calculate_priority(self) -> float:
@@ -50,9 +40,7 @@ class PriorityCalculator:
             and self.total_reviews != 0
             and self.newest_entry_timestamp != self.oldest_entry_timestamp
         ):
-            return self.total_reviews / (
-                self.newest_entry_timestamp - self.oldest_entry_timestamp
-            )
+            return self.total_reviews / (self.newest_entry_timestamp - self.oldest_entry_timestamp)
 
         return 0.0
 

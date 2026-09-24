@@ -41,9 +41,7 @@ def list_frozen_batch_paths(base_path: str | Path) -> list[Path]:
     if not d.is_dir():
         return []
 
-    return sorted(
-        p for p in d.glob("*.db") if p.is_file() and not p.name.endswith(".tmp")
-    )
+    return sorted(p for p in d.glob("*.db") if p.is_file() and not p.name.endswith(".tmp"))
 
 
 def open_batch_path(base_path: str | Path) -> Path | None:
@@ -123,9 +121,7 @@ def _appids_in_db_file(path: Path) -> set[int]:
     try:
         eng = create_engine(f"sqlite:///{path}")
         with eng.connect() as conn:
-            rows = conn.execute(
-                text("SELECT appid FROM games UNION SELECT DISTINCT appid FROM reviews")
-            ).fetchall()
+            rows = conn.execute(text("SELECT appid FROM games UNION SELECT DISTINCT appid FROM reviews")).fetchall()
         eng.dispose()
 
         return {int(r[0]) for r in rows}
@@ -188,10 +184,7 @@ def delete_app_from_open_batch(base_path: str | Path, appid: int) -> None:
             )
             conn.execute(text("DELETE FROM reviews WHERE appid = :a"), {"a": appid})
             conn.execute(
-                text(
-                    "DELETE FROM games WHERE appid = :a AND NOT EXISTS "
-                    "(SELECT 1 FROM reviews WHERE appid = :a)"
-                ),
+                text("DELETE FROM games WHERE appid = :a AND NOT EXISTS (SELECT 1 FROM reviews WHERE appid = :a)"),
                 {"a": appid},
             )
             # drop authors that no longer appear in any remaining review

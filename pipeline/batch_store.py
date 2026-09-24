@@ -48,9 +48,7 @@ MERGED_DIR_NAME = "merged"
 
 
 def total_pending_fragment_bytes(base_path: str | Path) -> int:
-    return (
-        open_batch_size_bytes(base_path) if open_batch_exists_with_data(base_path) else 0
-    )
+    return open_batch_size_bytes(base_path) if open_batch_exists_with_data(base_path) else 0
 
 
 def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
@@ -175,9 +173,7 @@ def _appids_with_fragments(base_path: str | Path) -> set[int]:
 
 
 def has_unpushed_local_merges(base_path: str | Path) -> bool:
-    return bool(list_frozen_batch_paths(base_path)) or open_batch_exists_with_data(
-        base_path
-    )
+    return bool(list_frozen_batch_paths(base_path)) or open_batch_exists_with_data(base_path)
 
 
 def reconcile_remote_workspace(
@@ -225,8 +221,7 @@ def reconcile_remote_workspace(
     if extra and not missing_frags:
         prefer = "local"
         logger.info(
-            "reconcile: prefer local (local_completed=%s hub_completed=%s "
-            "pending_batch_apps=%s)",
+            "reconcile: prefer local (local_completed=%s hub_completed=%s pending_batch_apps=%s)",
             len(local_completed),
             len(hub_completed),
             len(frag_appids),
@@ -258,8 +253,7 @@ def reconcile_remote_workspace(
     elif missing_frags:
         prefer = "hub"
         logger.warning(
-            "reconcile: local ahead but open batch missing appids=%s; "
-            "prefer hub and redo open segment",
+            "reconcile: local ahead but open batch missing appids=%s; prefer hub and redo open segment",
             sorted(missing_frags),
         )
         discard_open_batch(base)
@@ -267,8 +261,7 @@ def reconcile_remote_workspace(
         prefer = "hub"
         if frag_appids:
             logger.info(
-                "reconcile: prefer hub (local behind or empty); "
-                "discarding open batch appids=%s",
+                "reconcile: prefer hub (local behind or empty); discarding open batch appids=%s",
                 sorted(frag_appids),
             )
             discard_open_batch(base)

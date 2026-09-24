@@ -119,9 +119,7 @@ def discover_merged_batches(base_path: Path) -> list[Path]:
     root = base_path / "db" / "merged"
     if not root.is_dir():
         return []
-    return sorted(
-        p for p in root.glob("*.db") if p.is_file() and not p.name.endswith(".tmp")
-    )
+    return sorted(p for p in root.glob("*.db") if p.is_file() and not p.name.endswith(".tmp"))
 
 
 def discover_fragments(
@@ -149,9 +147,7 @@ def _fragment_review_count(path: Path) -> int:
     """Return ``COUNT(*)`` from the fragment's reviews table (0 if missing)."""
     try:
         with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as con:
-            row = con.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='reviews'"
-            ).fetchone()
+            row = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
             if not row or row[0] == 0:
                 return 0
             return int(con.execute("SELECT COUNT(*) FROM reviews").fetchone()[0])
@@ -203,10 +199,7 @@ def _merge_attached(
             before = conn.total_changes
 
             # New keys only (conflicts skipped).
-            conn.execute(
-                f"INSERT OR IGNORE INTO {table} ({col_list}) "
-                f"SELECT {col_list} FROM {schema_name}.{table}"
-            )
+            conn.execute(f"INSERT OR IGNORE INTO {table} ({col_list}) SELECT {col_list} FROM {schema_name}.{table}")
 
             # Existing keys: copy non-key columns from the fragment.
             # Alias both sides so attached vs main table names do not clash.
@@ -214,9 +207,7 @@ def _merge_attached(
                 set_clause = ", ".join(f"{c} = src.{c}" for c in non_keys)
                 join_on = " AND ".join(f"dst.{k} = src.{k}" for k in key_parts)
                 conn.execute(
-                    f"UPDATE {table} AS dst SET {set_clause} "
-                    f"FROM {schema_name}.{table} AS src "
-                    f"WHERE {join_on}"
+                    f"UPDATE {table} AS dst SET {set_clause} FROM {schema_name}.{table} AS src WHERE {join_on}"
                 )
 
             counts[table] = conn.total_changes - before
@@ -282,10 +273,7 @@ def merge_fragments(
         dynamic_ncols=True,
         disable=not show_progress,
         desc="merge",
-        bar_format=(
-            "{l_bar}{bar}| {n_fmt}/{total_fmt} reviews "
-            "[{elapsed}<{remaining}, {rate_fmt}] {postfix}"
-        ),
+        bar_format=("{l_bar}{bar}| {n_fmt}/{total_fmt} reviews [{elapsed}<{remaining}, {rate_fmt}] {postfix}"),
     )
     try:
         for frag_path, n_reviews, size_bytes in planned:
@@ -296,8 +284,7 @@ def merge_fragments(
 
             step = n_reviews if total_reviews > 0 else 1
             bar.set_postfix_str(
-                f"{frag_path.parent.name}/{frag_path.name} "
-                f"({size_bytes / (1024 * 1024):.1f} MiB)",
+                f"{frag_path.parent.name}/{frag_path.name} ({size_bytes / (1024 * 1024):.1f} MiB)",
                 refresh=False,
             )
             bar.update(step)
@@ -326,8 +313,7 @@ def _parse_appids(raw: str | None) -> set[int] | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Combine db/merged/*.db batch files into one SQLite DB "
-            "(or explicit paths). Later files win on conflict."
+            "Combine db/merged/*.db batch files into one SQLite DB (or explicit paths). Later files win on conflict."
         ),
     )
     parser.add_argument(

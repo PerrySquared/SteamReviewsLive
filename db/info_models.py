@@ -176,11 +176,7 @@ class InfoDatabase:
                 count += 1
                 continue
 
-            if (
-                existing.name != name
-                or existing.type != app_type
-                or existing.release_state != release_state
-            ):
+            if existing.name != name or existing.type != app_type or existing.release_state != release_state:
                 existing.name = name
                 existing.type = app_type
                 existing.release_state = release_state
@@ -203,10 +199,7 @@ class InfoDatabase:
         if app is None:
             return False
 
-        changed = (
-            app.release_coming_soon != release_coming_soon
-            or app.release_date_raw != release_date_raw
-        )
+        changed = app.release_coming_soon != release_coming_soon or app.release_date_raw != release_date_raw
         if changed:
             app.release_date_raw = release_date_raw
             app.release_coming_soon = release_coming_soon

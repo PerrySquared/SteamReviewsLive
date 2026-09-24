@@ -29,9 +29,7 @@ def _parse_appid_list(value: str) -> list[int]:
     try:
         return [int(p) for p in parts]
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(
-            f"invalid appid list {value!r}: expected comma-separated integers"
-        ) from exc
+        raise argparse.ArgumentTypeError(f"invalid appid list {value!r}: expected comma-separated integers") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,10 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         "--min-priority",
         type=_parse_cli_min_priority,
         default=0.0,
-        help=(
-            "Queue filter: number threshold, 'all', 'unprioritized', "
-            "or '<number>+unprioritized' (default: 0)."
-        ),
+        help=("Queue filter: number threshold, 'all', 'unprioritized', or '<number>+unprioritized' (default: 0)."),
     )
     parser.add_argument(
         "--until-timestamp",
@@ -94,8 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default=None,
         help=(
-            "HF dataset repo for --workspace remote "
-            "(e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
+            "HF dataset repo for --workspace remote (e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
         ),
     )
     parser.add_argument(
@@ -114,8 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=15.0,
         help=(
-            "Stop starting new apps this many minutes before max-minutes "
-            "so residual merge can finish (default: 15)."
+            "Stop starting new apps this many minutes before max-minutes so residual merge can finish (default: 15)."
         ),
     )
     parser.add_argument(

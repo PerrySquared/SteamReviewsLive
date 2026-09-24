@@ -82,9 +82,7 @@ def read_checkpoint(
     if workspace is not None:
         checkpoint["workspace"] = workspace
 
-    checkpoint["completed_appids"] = sorted(
-        {int(appid) for appid in checkpoint["completed_appids"]}
-    )
+    checkpoint["completed_appids"] = sorted({int(appid) for appid in checkpoint["completed_appids"]})
     checkpoint.pop("current_appid", None)
 
     _persist_checkpoint(checkpoint, base_path)

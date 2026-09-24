@@ -99,9 +99,7 @@ class Review(Model):
     steam_purchase: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     received_for_free: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     refunded: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    written_during_early_access: Mapped[bool | None] = mapped_column(
-        Boolean, nullable=True
-    )
+    written_during_early_access: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     primarily_steam_deck: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     developer_response: Mapped[str | None] = mapped_column(Text, nullable=True)

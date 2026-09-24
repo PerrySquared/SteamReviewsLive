@@ -125,14 +125,10 @@ class ReviewsCrawler:
                 if need_summary and query_summary is not None:
                     total_reviews_fetched = query_summary.get("total_reviews")
                     # defensive check to ensure an int
-                    if isinstance(total_reviews_fetched, int) and not isinstance(
-                        total_reviews_fetched, bool
-                    ):
+                    if isinstance(total_reviews_fetched, int) and not isinstance(total_reviews_fetched, bool):
                         self.steam_reviews_total = total_reviews_fetched
 
-                reviews_page, reached_until_date = self.handle_timestamp_cutoff(
-                    reviews_page, until_timestamp
-                )
+                reviews_page, reached_until_date = self.handle_timestamp_cutoff(reviews_page, until_timestamp)
 
                 # start the throttle interval before yielding so page processing
                 # does not add another full delay before the next request
@@ -209,11 +205,7 @@ class ReviewsCrawler:
         reviews_page, new_cursor, _summary = fetched
 
         if not reviews_page:
-            if (
-                new_cursor
-                and new_cursor != current_cursor
-                and new_cursor not in seen_cursors
-            ):
+            if new_cursor and new_cursor != current_cursor and new_cursor not in seen_cursors:
                 return False
 
             self.finish_reason = "exhausted_page"
@@ -261,9 +253,7 @@ class ReviewsCrawler:
 
         return False
 
-    def handle_timestamp_cutoff(
-        self, reviews_page: list[dict], until_timestamp: int | None
-    ) -> tuple[list[dict], bool]:
+    def handle_timestamp_cutoff(self, reviews_page: list[dict], until_timestamp: int | None) -> tuple[list[dict], bool]:
         # unix timestamp, if an older/identical one was reached - filter
         # the response list and break the while loop to avoid duplication.
         # a few reviews could be lost on db seams (e.g. created on the same
@@ -308,9 +298,7 @@ class ReviewsCrawler:
 
             try:
                 async with self.session.get(full_endpoint, params=parameters) as response:
-                    wait_time = self._get_wait_time(
-                        response, attempt, self.BASE_DELAY, self.MAX_DELAY
-                    )
+                    wait_time = self._get_wait_time(response, attempt, self.BASE_DELAY, self.MAX_DELAY)
                     if wait_time == 0:
                         data = await response.json()
                         if data.get("success") == 1:
@@ -337,8 +325,7 @@ class ReviewsCrawler:
                         # retry delay for malformed successful responses
                         wait_time = self.BASE_DELAY
                         logger.warning(
-                            "api logical failure app_id=%s cursor=%s attempt=%d "
-                            "success=%r sleep=%.1fs",
+                            "api logical failure app_id=%s cursor=%s attempt=%d success=%r sleep=%.1fs",
                             app_id,
                             cursor,
                             attempt,
@@ -358,9 +345,7 @@ class ReviewsCrawler:
                     await response.release()
 
             except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
-                wait_time = self._get_wait_time(
-                    exc, attempt, self.BASE_DELAY, self.MAX_DELAY
-                )
+                wait_time = self._get_wait_time(exc, attempt, self.BASE_DELAY, self.MAX_DELAY)
                 logger.warning(
                     "request error app_id=%s cursor=%s attempt=%d %s: %s sleep=%.1fs",
                     app_id,
@@ -419,12 +404,8 @@ class ReviewsCrawler:
 
             return base_delay
 
-        if isinstance(
-            result, (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientError)
-        ):
-            return min(
-                base_delay * (delay_mult ** min(attempt, self.MAX_ATTEMPTS)), max_delay
-            ) + random.uniform(0, 2)
+        if isinstance(result, (TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientError)):
+            return min(base_delay * (delay_mult ** min(attempt, self.MAX_ATTEMPTS)), max_delay) + random.uniform(0, 2)
 
         return base_delay
 
