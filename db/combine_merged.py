@@ -2,9 +2,9 @@
 
 Looks under ``db/merged/*.db`` (skips in-progress ``*.db.tmp``).
 
-Work is done inside SQLite via ``ATTACH`` + set-based
-``INSERT OR IGNORE`` / ``UPDATE … FROM`` (no per-row Python loop).
-Fragments are applied in sorted path order; later files win on conflict.
+Uses SQLAlchemy ORM models + dialect upserts only (no raw table SQL).
+
+Inputs applied in sorted path order; later files win on conflict.
 
 Natural keys (same as the writer)::
 
@@ -12,7 +12,7 @@ Natural keys (same as the writer)::
   games       → appid
   reviews     → recommendationid
   hardwares   → recommendationid
-  reactions   → (recommendationid, reaction_type)   # id is not copied
+  reactions   → (recommendationid, reaction_type)
 
 Usage::
 
@@ -24,21 +24,24 @@ from __future__ import annotations
 
 import argparse
 import logging
-import sqlite3
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import Any, cast
 
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult, Engine
+from sqlalchemy.orm import Session
 from tqdm import tqdm
 
-from db.reviews_models import Model
+from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 
 logger = logging.getLogger(__name__)
 
-# Table, conflict target, columns copied from the attached DB.
-# reactions omits autoincrement ``id``.
-_MERGE_TABLES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+# (model, primary key column name(s), columns to copy / update)
+_MERGE_MODELS: tuple[tuple[type[Model], str | list[str], tuple[str, ...]], ...] = (
     (
-        "authors",
+        Author,
         "steamid",
         (
             "steamid",
@@ -49,9 +52,9 @@ _MERGE_TABLES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "num_reviews",
         ),
     ),
-    ("games", "appid", ("appid",)),
+    (Game, "appid", ("appid",)),
     (
-        "reviews",
+        Review,
         "recommendationid",
         (
             "recommendationid",
@@ -82,7 +85,7 @@ _MERGE_TABLES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "hardwares",
+        Hardware,
         "recommendationid",
         (
             "recommendationid",
@@ -107,11 +110,13 @@ _MERGE_TABLES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "reactions",
-        "recommendationid, reaction_type",
+        Reaction,
+        ["recommendationid", "reaction_type"],
         ("recommendationid", "reaction_type", "count"),
     ),
 )
+
+_CHUNK = 500
 
 
 def discover_merged_batches(base_path: Path) -> list[Path]:
@@ -127,14 +132,11 @@ def discover_fragments(
     *,
     appids: set[int] | None = None,
 ) -> list[Path]:
-    """Alias for discover_merged_batches (appids ignored; kept for call sites)."""
+    """Alias for discover_merged_batches (appids ignored)."""
     return discover_merged_batches(base_path)
 
 
 def _create_empty_output(path: Path) -> None:
-    """Create schema via SQLAlchemy metadata, then close (merge uses sqlite3)."""
-    from sqlalchemy import create_engine
-
     if path.exists():
         path.unlink()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -143,21 +145,24 @@ def _create_empty_output(path: Path) -> None:
     engine.dispose()
 
 
-def _fragment_review_count(path: Path) -> int:
-    """Return ``COUNT(*)`` from the fragment's reviews table (0 if missing)."""
-    try:
-        with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as con:
-            row = con.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
-            if not row or row[0] == 0:
-                return 0
-            return int(con.execute("SELECT COUNT(*) FROM reviews").fetchone()[0])
+def _engine_for(path: Path) -> Engine:
+    return create_engine(f"sqlite:///{path.resolve()}")
 
-    except sqlite3.Error:
+
+def _fragment_review_count(path: Path) -> int:
+    try:
+        eng = _engine_for(path)
+        with Session(eng) as session:
+            n = session.scalar(select(func.count()).select_from(Review))
+        eng.dispose()
+
+        return int(n or 0)
+
+    except Exception:
         return 0
 
 
 def plan_fragments(paths: Sequence[Path]) -> list[tuple[Path, int, int]]:
-    """Return ``(path, review_count, size_bytes)`` for progress / ETA."""
     planned: list[tuple[Path, int, int]] = []
     for path in paths:
         n = _fragment_review_count(path)
@@ -165,63 +170,77 @@ def plan_fragments(paths: Sequence[Path]) -> list[tuple[Path, int, int]]:
             size = path.stat().st_size
         except OSError:
             size = 0
-
         planned.append((path, n, size))
-
     return planned
 
 
-def _merge_attached(
-    conn: sqlite3.Connection,
-    frag_path: Path,
-    schema_name: str = "frag",
+def _row_to_dict(obj: Model, columns: tuple[str, ...]) -> dict[str, Any]:
+    return {c: getattr(obj, c) for c in columns}
+
+
+def _upsert_chunk(
+    session: Session,
+    model: type[Model],
+    pk: str | list[str],
+    columns: tuple[str, ...],
+    rows: list[dict[str, Any]],
+) -> int:
+    if not rows:
+        return 0
+
+    key_cols = [pk] if isinstance(pk, str) else list(pk)
+    key_set = set(key_cols)
+    stmt = sqlite_insert(model).values(rows)
+    update_values = {c: getattr(stmt.excluded, c) for c in columns if c not in key_set}
+
+    if update_values:
+        stmt = stmt.on_conflict_do_update(index_elements=key_cols, set_=update_values)
+    else:
+        stmt = stmt.on_conflict_do_nothing(index_elements=key_cols)
+
+    result = cast(CursorResult[Any], session.execute(stmt))
+
+    return int(result.rowcount or 0)
+
+
+def _merge_one_file(
+    dest_session: Session,
+    src_path: Path,
 ) -> dict[str, int]:
-    """ATTACH one fragment and upsert each table set-wise.
+    """Copy all tables from src into dest via SQLAlchemy upserts."""
+    counts: dict[str, int] = {
+        "authors": 0,
+        "games": 0,
+        "reviews": 0,
+        "hardwares": 0,
+        "reactions": 0,
+    }
 
-    SQLite rejects ``INSERT … SELECT … ON CONFLICT … DO UPDATE`` when the
-    SELECT reads an attached database (syntax error near DO). Use the
-    equivalent two-step form that stays set-based:
-
-      INSERT OR IGNORE  — insert rows whose conflict keys are new
-      UPDATE … FROM     — overwrite non-key columns for keys already present
-
-    Later fragments still win because UPDATE runs after IGNORE on each file.
-    """
-    safe = str(frag_path.resolve()).replace("'", "''")
-    conn.execute(f"ATTACH DATABASE '{safe}' AS {schema_name}")
-    counts: dict[str, int] = {}
+    src_eng = _engine_for(src_path)
     try:
-        for table, conflict, columns in _MERGE_TABLES:
-            col_list = ", ".join(columns)
-            key_parts = [p.strip() for p in conflict.split(",")]
-            non_keys = [c for c in columns if c not in set(key_parts)]
+        with Session(src_eng) as src_session:
+            for model, pk, columns in _MERGE_MODELS:
+                table = model.__tablename__
+                # stream in chunks
+                offset = 0
 
-            before = conn.total_changes
+                while True:
+                    rows_orm = src_session.scalars(select(model).offset(offset).limit(_CHUNK)).all()
 
-            # New keys only (conflicts skipped).
-            conn.execute(f"INSERT OR IGNORE INTO {table} ({col_list}) SELECT {col_list} FROM {schema_name}.{table}")
+                    if not rows_orm:
+                        break
 
-            # Existing keys: copy non-key columns from the fragment.
-            # Alias both sides so attached vs main table names do not clash.
-            if non_keys:
-                set_clause = ", ".join(f"{c} = src.{c}" for c in non_keys)
-                join_on = " AND ".join(f"dst.{k} = src.{k}" for k in key_parts)
-                conn.execute(
-                    f"UPDATE {table} AS dst SET {set_clause} FROM {schema_name}.{table} AS src WHERE {join_on}"
-                )
+                    payload = [_row_to_dict(r, columns) for r in rows_orm]
+                    n = _upsert_chunk(dest_session, model, pk, columns, payload)
+                    counts[table] = counts.get(table, 0) + max(n, 0)
+                    offset += len(rows_orm)
+                    if len(rows_orm) < _CHUNK:
+                        break
 
-            counts[table] = conn.total_changes - before
-        conn.commit()
-
-    except Exception:
-        conn.rollback()
-        raise
+            dest_session.commit()
 
     finally:
-        try:
-            conn.execute(f"DETACH DATABASE {schema_name}")
-        except sqlite3.Error:
-            pass
+        src_eng.dispose()
 
     return counts
 
@@ -233,13 +252,13 @@ def merge_fragments(
     replace_output: bool = True,
     show_progress: bool = True,
 ) -> dict[str, int]:
-    """Merge fragments into ``output_path`` using SQLite ATTACH + set-based upserts."""
+    """Merge batch files into ``output_path`` using SQLAlchemy upserts."""
     paths = list(fragment_paths)
     if not paths:
-        raise FileNotFoundError("no fragment databases found to merge")
+        raise FileNotFoundError("no batch databases found to merge")
 
     if show_progress:
-        logger.info("scanning fragments for progress totals")
+        logger.info("scanning batch files for progress totals")
     planned = plan_fragments(paths)
     total_reviews = sum(n for _, n, _ in planned)
     total_bytes = sum(sz for _, _, sz in planned)
@@ -247,12 +266,9 @@ def merge_fragments(
     if replace_output or not output_path.exists():
         _create_empty_output(output_path)
 
-    conn = sqlite3.connect(output_path)
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    engine = _engine_for(output_path)
 
-    stats = {
+    stats: dict[str, int] = {
         "fragments": 0,
         "authors": 0,
         "games": 0,
@@ -263,8 +279,6 @@ def merge_fragments(
         "input_bytes": total_bytes,
     }
 
-    # Progress unit = review rows in each fragment (proxy for work).
-    # tqdm ETA uses observed rate after the first updates.
     bar_total = total_reviews if total_reviews > 0 else len(planned)
     bar = tqdm(
         total=bar_total,
@@ -276,38 +290,28 @@ def merge_fragments(
         bar_format=("{l_bar}{bar}| {n_fmt}/{total_fmt} reviews [{elapsed}<{remaining}, {rate_fmt}] {postfix}"),
     )
     try:
-        for frag_path, n_reviews, size_bytes in planned:
-            counts = _merge_attached(conn, frag_path)
-            stats["fragments"] += 1
-            for table, n in counts.items():
-                stats[table] = stats.get(table, 0) + n
+        with Session(engine) as dest_session:
+            for frag_path, n_reviews, size_bytes in planned:
+                counts = _merge_one_file(dest_session, frag_path)
+                stats["fragments"] += 1
 
-            step = n_reviews if total_reviews > 0 else 1
-            bar.set_postfix_str(
-                f"{frag_path.parent.name}/{frag_path.name} ({size_bytes / (1024 * 1024):.1f} MiB)",
-                refresh=False,
-            )
-            bar.update(step)
+                for table, n in counts.items():
+                    stats[table] = stats.get(table, 0) + n
+
+                step = n_reviews if total_reviews > 0 else 1
+
+                bar.set_postfix_str(
+                    f"{frag_path.name} ({size_bytes / (1024 * 1024):.1f} MiB)",
+                    refresh=False,
+                )
+
+                bar.update(step)
 
     finally:
         bar.close()
-        conn.close()
+        engine.dispose()
 
     return stats
-
-
-def _parse_appids(raw: str | None) -> set[int] | None:
-    if raw is None or not raw.strip():
-        return None
-
-    out: set[int] = set()
-
-    for part in raw.split(","):
-        part = part.strip()
-        if part:
-            out.add(int(part))
-
-    return out or None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -320,14 +324,14 @@ def main(argv: list[str] | None = None) -> int:
         "--base-path",
         type=Path,
         default=Path("."),
-        help="Project root that contains db/apps/ (default: .)",
+        help="Project root containing db/merged/ (default: .)",
     )
     parser.add_argument(
         "--output",
         "-o",
         type=Path,
         required=True,
-        help="Destination merged database path",
+        help="Destination combined database path",
     )
     parser.add_argument(
         "inputs",
@@ -367,20 +371,11 @@ def main(argv: list[str] | None = None) -> int:
         replace_output=not args.keep_output,
     )
 
-    input_rev = stats.get("input_reviews", 0)
-    input_mib = stats.get("input_bytes", 0) / (1024 * 1024)
-
     logger.info(
-        "done: fragments=%s input_reviews=%s input_MiB=%.1f "
-        "changes authors=%s games=%s reviews=%s hardwares=%s reactions=%s -> %s",
+        "done: batches=%s input_reviews=%s changes reviews=%s -> %s",
         stats["fragments"],
-        input_rev,
-        input_mib,
-        stats.get("authors", 0),
-        stats.get("games", 0),
+        stats.get("input_reviews", 0),
         stats.get("reviews", 0),
-        stats.get("hardwares", 0),
-        stats.get("reactions", 0),
         output,
     )
 

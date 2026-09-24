@@ -234,6 +234,6 @@ class InfoDatabase:
         return len(session.scalars(query).all())
 
     def vacuum(self) -> None:
-        with self.engine.connect() as connection:
+        # SQLite VACUUM must run outside a transaction
+        with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             connection.execute(text("VACUUM"))
-            connection.commit()
