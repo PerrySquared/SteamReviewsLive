@@ -194,6 +194,13 @@ async def iterate_over_apps(
                 workspace=workspace,
             )
 
+            # zero-review trusted finish: still mark app in open batch so
+            # reconcile does not treat completed+no-reviews as inconsistent
+            if result.trusted and not result.wrote_batch_data:
+                from db.open_batch import record_app_in_open_batch
+
+                record_app_in_open_batch(base_path, appid)
+
             if result.wrote_batch_data:
                 pending_giB = total_pending_fragment_bytes(base_path) / (1024**3)
                 logger.info(
@@ -352,20 +359,6 @@ async def gather_reviews_for_one_app(
     )
 
 
-def discard_fragment_tree(appid: int, base_path: str | Path) -> None:
-    """Remove one app's rows from the open batch (untrusted / cleanup)."""
-    from db.open_batch import delete_app_from_open_batch
-
-    delete_app_from_open_batch(base_path, appid)
-
-
-def discard_all_local_fragments(base_path: str | Path) -> None:
-    """Remove the entire open batch."""
-    from db.open_batch import discard_open_batch
-
-    discard_open_batch(base_path)
-
-
 def get_recent_timestamp(base_path: str | Path, appid: int):
     """Most recent timestamp for an app from info.db, if processed before."""
     info_db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
@@ -490,6 +483,5 @@ def handle_runtime_limits(
     time_elapsed = datetime.now(UTC) - start_time
     if time_elapsed > timedelta(minutes=max_minutes):
         logger.info("appid=%s scheduled restart; exiting", appid)
-        # open-batch rows for this in-progress app are dropped via Writer/aexit
-        # or discard_fragment_tree; budget stop leaves trusted apps in the batch
+        # in-progress app rows dropped via Writer/aexit; trusted apps stay in open batch
         raise RunBudgetExceeded()

@@ -71,6 +71,23 @@ def ensure_open_batch(base_path: str | Path) -> Path:
     return path
 
 
+def record_app_in_open_batch(base_path: str | Path, appid: int) -> None:
+    """Mark app as present in the open batch with no reviews (zero-review finish).
+
+    inserts a games row so reconcile treats the app as covered without review rows.
+    """
+    path = ensure_open_batch(base_path)
+    eng = create_engine(f"sqlite:///{path}")
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text("INSERT OR IGNORE INTO games (appid) VALUES (:a)"),
+                {"a": int(appid)},
+            )
+    finally:
+        eng.dispose()
+
+
 def open_batch_exists_with_data(base_path: str | Path) -> bool:
     path = open_batch_path(base_path)
 
@@ -102,10 +119,13 @@ def open_batch_size_bytes(base_path: str | Path) -> int:
 
 
 def _appids_in_db_file(path: Path) -> set[int]:
+    """Appids with reviews and/or a games row (zero-review trusted finish)."""
     try:
         eng = create_engine(f"sqlite:///{path}")
         with eng.connect() as conn:
-            rows = conn.execute(text("SELECT DISTINCT appid FROM reviews")).fetchall()
+            rows = conn.execute(
+                text("SELECT appid FROM games UNION SELECT DISTINCT appid FROM reviews")
+            ).fetchall()
         eng.dispose()
 
         return {int(r[0]) for r in rows}
@@ -144,6 +164,14 @@ def delete_app_from_open_batch(base_path: str | Path, appid: int) -> None:
     eng = create_engine(f"sqlite:///{path}")
     try:
         with eng.begin() as conn:
+            # steamids for this app before deleting reviews
+            steamids = [
+                r[0]
+                for r in conn.execute(
+                    text("SELECT DISTINCT steamid FROM reviews WHERE appid = :a"),
+                    {"a": appid},
+                ).fetchall()
+            ]
             conn.execute(
                 text(
                     "DELETE FROM reactions WHERE recommendationid IN "
@@ -166,6 +194,15 @@ def delete_app_from_open_batch(base_path: str | Path, appid: int) -> None:
                 ),
                 {"a": appid},
             )
+            # drop authors that no longer appear in any remaining review
+            for sid in steamids:
+                conn.execute(
+                    text(
+                        "DELETE FROM authors WHERE steamid = :s AND NOT EXISTS "
+                        "(SELECT 1 FROM reviews WHERE steamid = :s)"
+                    ),
+                    {"s": sid},
+                )
 
     finally:
         eng.dispose()

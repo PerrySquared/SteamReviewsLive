@@ -28,7 +28,6 @@ from db.open_batch import (
     freeze_open_batch,
     list_frozen_batch_paths,
     open_batch_exists_with_data,
-    open_batch_path,
     open_batch_size_bytes,
 )
 from pipeline.checkpoint import _checkpoint_path, read_checkpoint
@@ -48,14 +47,6 @@ DEFAULT_CONTINUE_THRESHOLD_MINUTES = 60
 MERGED_DIR_NAME = "merged"
 
 
-def list_pending_fragments(base_path: str | Path) -> list[Path]:
-    """Paths that constitute pending batch data (0 or 1 ``*.db.tmp``)."""
-    path = open_batch_path(base_path)
-    if path is not None and open_batch_exists_with_data(base_path):
-        return [path]
-    return []
-
-
 def total_pending_fragment_bytes(base_path: str | Path) -> int:
     return (
         open_batch_size_bytes(base_path) if open_batch_exists_with_data(base_path) else 0
@@ -64,32 +55,6 @@ def total_pending_fragment_bytes(base_path: str | Path) -> int:
 
 def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
     return total_pending_fragment_bytes(base_path) >= FRAGMENT_BATCH_BYTES
-
-
-def merge_pending_fragments(base_path: str | Path) -> Path | None:
-    """Freeze open.db to merged/<ts>.db for publish.
-
-    Returns the frozen path, or None if there is nothing to publish.
-    Does not delete data until after successful publish (caller handles).
-    """
-    base = Path(base_path)
-    if not open_batch_exists_with_data(base):
-        return None
-    size_giB = open_batch_size_bytes(base) / (1024**3)
-    logger.info("freezing open batch (%.2f GiB) for publish", size_giB)
-    output = freeze_open_batch(base)
-    if output is not None:
-        logger.info("open batch frozen -> %s", output)
-    return output
-
-
-def delete_fragment_paths(paths: list[Path], base_path: str | Path) -> None:
-    """no-op compatibility: open batch is already frozen away on flush"""
-    return
-
-
-def _discard_all_local_fragments(base_path: str | Path) -> None:
-    discard_open_batch(base_path)
 
 
 def flush_batch(
@@ -101,62 +66,73 @@ def flush_batch(
     """Finish open ``*.db.tmp`` if present, then publish when ``store`` is set.
 
     1. If a ``*.db.tmp`` has data, rename to ``*.db`` (write complete).
-    2. Pick the frozen ``*.db`` to publish (newly frozen or leftover).
-    3. If ``store`` is set and (we have a merge file **or** ``publish_if_empty``):
-       atomic Hub commit. On failure, leave ``*.db`` for retry (not renamed
-       back to ``.tmp`` — write phase already finished).
+    2. Collect **all** frozen ``*.db`` files (including leftovers from failed
+       uploads — not only the newest).
+    3. If ``store`` is set and (we have merge file(s) **or** ``publish_if_empty``):
+       atomic Hub commit of info + checkpoint [+ every frozen merge]. On failure,
+       leave all ``*.db`` for retry.
     4. After success:
-       - **remote:** delete local ``*.db`` (Hub has it)
-       - **local:** keep ``*.db`` on disk
+       - **remote:** delete every local frozen ``*.db`` that was published
+       - **local:** keep frozen files on disk
 
     Returns True if a freeze and/or Hub publish happened.
     """
     base = Path(base_path)
     had_tmp = open_batch_exists_with_data(base)
-    merged_path: Path | None = None
 
     if had_tmp:
-        merged_path = merge_pending_fragments(base)
-        if merged_path is None and not publish_if_empty:
-            return False
+        freeze_open_batch(base)
 
-    if merged_path is None:
-        frozen = list_frozen_batch_paths(base)
-        if frozen:
-            merged_path = frozen[-1]
+    frozen = list_frozen_batch_paths(base)
+    had_merge = bool(frozen)
 
     did_publish = False
-    had_merge = merged_path is not None and merged_path.is_file()
 
     if store is not None:
         if had_merge or publish_if_empty:
             try:
-                store.publish_merge_bundle(base, merged_path if had_merge else None)
+                store.publish_merge_bundle(
+                    base,
+                    frozen if had_merge else None,
+                )
             except Exception:
-                # leave *.db as-is for retry; write phase already done
                 logger.exception(
-                    "publish_merge failed; frozen batch kept at %s",
-                    merged_path,
+                    "publish_merge failed; frozen batch(es) kept: %s",
+                    [p.name for p in frozen],
                 )
                 raise
             did_publish = True
+
         else:
             return False
+
     elif not had_tmp and not had_merge:
         return False
 
-    if store is not None and had_merge and merged_path is not None:
-        merged_path.unlink(missing_ok=True)
+    if store is not None and had_merge:
+        for merged_path in frozen:
+            if merged_path.is_file():
+                merged_path.unlink(missing_ok=True)
+
         try:
-            parent = merged_path.parent
+            parent = merged_dir_path(base)
             if parent.is_dir() and not any(parent.iterdir()):
                 parent.rmdir()
+
         except OSError:
             pass
-    elif had_merge and merged_path is not None:
-        logger.info("local batch kept at %s", merged_path)
+
+    elif had_merge:
+        logger.info(
+            "local batch(es) kept: %s",
+            [p.name for p in frozen],
+        )
 
     return bool(had_tmp or had_merge) or did_publish
+
+
+def merged_dir_path(base_path: str | Path) -> Path:
+    return Path(base_path) / "db" / MERGED_DIR_NAME
 
 
 def drop_local_merges_already_on_hub(store: HfStore, base_path: str | Path) -> int:

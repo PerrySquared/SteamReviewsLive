@@ -1,6 +1,6 @@
-"""Merge per-app review fragment SQLite files into one database.
+"""Combine finished batch merge DBs into one SQLite file.
 
-Fragments live under ``<base>/db/apps/<appid>/<YYYYMMDDTHHMMSSZ>.db``.
+Looks under ``db/merged/*.db`` (skips in-progress ``*.db.tmp``).
 
 Work is done inside SQLite via ``ATTACH`` + set-based
 ``INSERT OR IGNORE`` / ``UPDATE … FROM`` (no per-row Python loop).
@@ -16,8 +16,8 @@ Natural keys (same as the writer)::
 
 Usage::
 
-    python -m db.merge_fragments --base-path . --output merged_reviews.db
-    python -m db.merge_fragments --base-path . -o out.db --appids 730,570
+    python -m db.combine_merged --base-path . --output all_reviews.db
+    python -m db.combine_merged -o out.db a.db b.db
 """
 
 from __future__ import annotations
@@ -114,31 +114,23 @@ _MERGE_TABLES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+def discover_merged_batches(base_path: Path) -> list[Path]:
+    """Finished batch DBs under db/merged (not open *.db.tmp)."""
+    root = base_path / "db" / "merged"
+    if not root.is_dir():
+        return []
+    return sorted(
+        p for p in root.glob("*.db") if p.is_file() and not p.name.endswith(".tmp")
+    )
+
+
 def discover_fragments(
     base_path: Path,
     *,
     appids: set[int] | None = None,
 ) -> list[Path]:
-    """Return fragment paths under db/apps, sorted so later files win on upsert."""
-    apps_root = base_path / "db" / "apps"
-    if not apps_root.is_dir():
-        return []
-
-    paths: list[Path] = []
-    for app_dir in sorted(apps_root.iterdir()):
-        if not app_dir.is_dir() or not app_dir.name.isdigit():
-            continue
-
-        if appids is not None and int(app_dir.name) not in appids:
-            continue
-
-        for path in sorted(app_dir.glob("*.db")):
-            if path.name.endswith(".tmp"):
-                continue
-
-            paths.append(path)
-
-    return paths
+    """Alias for discover_merged_batches (appids ignored; kept for call sites)."""
+    return discover_merged_batches(base_path)
 
 
 def _create_empty_output(path: Path) -> None:
@@ -334,8 +326,8 @@ def _parse_appids(raw: str | None) -> set[int] | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Merge db/apps/<appid>/*.db review fragments into one SQLite file "
-            "(ATTACH + INSERT SELECT ON CONFLICT; later fragment wins)."
+            "Combine db/merged/*.db batch files into one SQLite DB "
+            "(or explicit paths). Later files win on conflict."
         ),
     )
     parser.add_argument(
@@ -352,10 +344,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Destination merged database path",
     )
     parser.add_argument(
-        "--appids",
-        type=str,
-        default=None,
-        help="Optional comma-separated appid filter (default: all under db/apps)",
+        "inputs",
+        nargs="*",
+        type=Path,
+        help="Optional explicit .db paths (default: all under db/merged/)",
     )
     parser.add_argument(
         "--keep-output",
@@ -371,14 +363,17 @@ def main(argv: list[str] | None = None) -> int:
 
     base = args.base_path.resolve()
     output = args.output.resolve()
-    appids = _parse_appids(args.appids)
 
-    fragments = discover_fragments(base, appids=appids)
+    if args.inputs:
+        fragments = [p.resolve() for p in args.inputs]
+    else:
+        fragments = discover_merged_batches(base)
+
     if not fragments:
-        logger.error("no fragments under %s", base / "db" / "apps")
+        logger.error("no merged batch files under %s", base / "db" / "merged")
         return 1
 
-    logger.info("found %s fragment(s) under %s", len(fragments), base / "db" / "apps")
+    logger.info("combining %s batch file(s)", len(fragments))
 
     stats = merge_fragments(
         fragments,

@@ -74,6 +74,7 @@ class HfStore:
                     repo_type=self.repo_type,
                 )
             )
+
         except (EntryNotFoundError, RepositoryNotFoundError, OSError, ValueError):
             return False
         except Exception:
@@ -85,6 +86,7 @@ class HfStore:
                     repo_type=self.repo_type,
                 )
                 return True
+
             except Exception:
                 return False
 
@@ -207,46 +209,18 @@ class HfStore:
         assert last_exc is not None
         raise last_exc
 
-    def publish_app_bundle(
-        self,
-        base_path: str | Path,
-        appid: int,
-        fragment_path: Path | None = None,
-    ) -> None:
-        """Legacy per-app publish (unused by batch mode). Kept for compatibility.
-
-        Prefer ``publish_merge_bundle`` for remote batch accumulation.
-        """
-        base = Path(base_path)
-        info_local = base / "db" / "info" / "steam_apps_info.db"
-        ckpt_local = base / "checkpoints" / "checkpoint.json"
-
-        files: list[tuple[Path, str]] = [
-            (ckpt_local, CHECKPOINT_REPO_PATH),
-            (info_local, INFO_DB_REPO_PATH),
-        ]
-
-        if fragment_path is not None:
-            fragment_path = Path(fragment_path)
-            files.insert(0, (fragment_path, f"apps/{appid}/{fragment_path.name}"))
-            msg = f"appid={appid} fragment={fragment_path.name} + checkpoint + info.db"
-        else:
-            msg = f"appid={appid} checkpoint + info.db (no new reviews)"
-
-        self.commit_paths(files, commit_message=msg)
-
     def publish_merge_bundle(
         self,
         base_path: str | Path,
-        merged_path: Path | None = None,
+        merged_path: Path | list[Path] | None = None,
     ) -> None:
-        """Atomic commit: checkpoint + info.db, and optional merged reviews DB.
+        """Atomic commit: checkpoint + info.db, and optional merged reviews DB(s).
 
         Hub paths::
 
             checkpoints/checkpoint.json
             info/steam_apps_info.db
-            merged/<YYYYMMDDTHHMMSSZ>.db   (when merged_path is set)
+            merged/<YYYYMMDDTHHMMSSZ>.db   (one or more when merged_path is set)
         """
         base = Path(base_path)
         info_local = base / "db" / "info" / "steam_apps_info.db"
@@ -262,12 +236,19 @@ class HfStore:
             (info_local, INFO_DB_REPO_PATH),
         ]
 
+        merge_paths: list[Path] = []
         if merged_path is not None:
-            merged_path = Path(merged_path)
-            if not merged_path.is_file():
-                raise FileNotFoundError(f"merged db missing: {merged_path}")
-            files.insert(0, (merged_path, f"merged/{merged_path.name}"))
-            msg = f"batch merge={merged_path.name} + checkpoint + info.db"
+            raw = merged_path if isinstance(merged_path, list) else [merged_path]
+            for mp in raw:
+                mp = Path(mp)
+                if not mp.is_file():
+                    raise FileNotFoundError(f"merged db missing: {mp}")
+                merge_paths.append(mp)
+                files.insert(0, (mp, f"merged/{mp.name}"))
+
+        if merge_paths:
+            names = ",".join(p.name for p in merge_paths)
+            msg = f"batch merge={names} + checkpoint + info.db"
         else:
             msg = "checkpoint + info.db (no pending fragments)"
 
