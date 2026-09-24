@@ -1,16 +1,12 @@
-"""Batch fragment accumulation, merge, Hub publish, and local/Hub reconciliation.
+"""Open-batch accumulation, Hub publish, and local/Hub reconciliation.
 
-Both local and remote modes accumulate review fragments until either:
+Reviews are written into ``db/merged/<ts>.db.tmp`` while crawling.
+``.db.tmp`` means write in progress; on flush it is renamed to ``*.db``
+(batch complete). Publish failure leaves ``*.db`` for retry. Successful
+remote publish deletes the local ``*.db``. On remote start, local ``*.db``
+files already present on the Hub are deleted (existence check only).
 
-* total pending fragment size exceeds ``FRAGMENT_BATCH_BYTES`` (5 GiB), or
-* the pipeline exits safely (queue drained or crawl budget reserved for merge).
-
-Then fragments are merged into ``db/merged/<ts>.db`` and the source fragments
-are deleted. Remote mode additionally publishes atomically
-(``info.db`` + ``checkpoint.json`` + merged DB) and only deletes fragments
-after a successful Hub commit. Local mode keeps the merged file on disk.
-
-Hub layout addition::
+Hub layout::
 
     merged/<YYYYMMDDTHHMMSSZ>.db
 """
@@ -25,7 +21,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from db.merge_fragments import discover_fragments, merge_fragments
+from db.open_batch import (
+    appids_pending_local,
+    delete_app_from_open_batch,
+    discard_open_batch,
+    freeze_open_batch,
+    list_frozen_batch_paths,
+    open_batch_exists_with_data,
+    open_batch_path,
+    open_batch_size_bytes,
+)
 from pipeline.checkpoint import _checkpoint_path, read_checkpoint
 from pipeline.hf_store import (
     CHECKPOINT_REPO_PATH,
@@ -36,128 +41,55 @@ from pipeline.queue import MinPriority
 
 logger = logging.getLogger(__name__)
 
-# Default 5 GiB; override for tests: FRAGMENT_BATCH_BYTES=1048576
 FRAGMENT_BATCH_BYTES = int(os.environ.get("FRAGMENT_BATCH_BYTES", str(5 * 1024**3)))
-# Stop starting new apps this many minutes before max_minutes so merge can finish.
 DEFAULT_MERGE_RESERVE_MINUTES = 15
-# After a mid-run merge, only keep crawling if at least this much budget remains.
 DEFAULT_CONTINUE_THRESHOLD_MINUTES = 60
 
 MERGED_DIR_NAME = "merged"
 
 
 def list_pending_fragments(base_path: str | Path) -> list[Path]:
-    """Fragment paths under db/apps (same discovery as merge_fragments)."""
-    return discover_fragments(Path(base_path))
+    """Paths that constitute pending batch data (0 or 1 ``*.db.tmp``)."""
+    path = open_batch_path(base_path)
+    if path is not None and open_batch_exists_with_data(base_path):
+        return [path]
+    return []
 
 
 def total_pending_fragment_bytes(base_path: str | Path) -> int:
-    total = 0
-
-    for path in list_pending_fragments(base_path):
-        try:
-            total += path.stat().st_size
-        except OSError:
-            pass
-
-    return total
+    return (
+        open_batch_size_bytes(base_path) if open_batch_exists_with_data(base_path) else 0
+    )
 
 
 def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
     return total_pending_fragment_bytes(base_path) >= FRAGMENT_BATCH_BYTES
 
 
-def _merged_output_path(base_path: str | Path) -> Path:
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    out_dir = Path(base_path) / "db" / MERGED_DIR_NAME
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    return out_dir / f"{ts}.db"
-
-
 def merge_pending_fragments(base_path: str | Path) -> Path | None:
-    """Merge all pending fragments into ``db/merged/<ts>.db``.
+    """Freeze open.db to merged/<ts>.db for publish.
 
-    Returns the merged path, or None if there is nothing to merge.
-    Does not delete source fragments (caller deletes after successful publish).
+    Returns the frozen path, or None if there is nothing to publish.
+    Does not delete data until after successful publish (caller handles).
     """
     base = Path(base_path)
-    paths = list_pending_fragments(base)
-
-    if not paths:
+    if not open_batch_exists_with_data(base):
         return None
-
-    output = _merged_output_path(base)
-    logger.info(
-        "merging %s fragment(s) (%.2f GiB) -> %s",
-        len(paths),
-        total_pending_fragment_bytes(base) / (1024**3),
-        output,
-    )
-
-    stats = merge_fragments(paths, output, replace_output=True, show_progress=True)
-    logger.info(
-        "merge done: fragments=%s input_reviews=%s -> %s",
-        stats.get("fragments", 0),
-        stats.get("input_reviews", 0),
-        output,
-    )
-
+    size_giB = open_batch_size_bytes(base) / (1024**3)
+    logger.info("freezing open batch (%.2f GiB) for publish", size_giB)
+    output = freeze_open_batch(base)
+    if output is not None:
+        logger.info("open batch frozen -> %s", output)
     return output
 
 
 def delete_fragment_paths(paths: list[Path], base_path: str | Path) -> None:
-    """Remove fragment files and empty app directories after a successful merge/flush."""
-    base = Path(base_path)
-    app_dirs: set[Path] = set()
-
-    for path in paths:
-        path = Path(path)
-        if path.is_file():
-            path.unlink(missing_ok=True)
-        app_dirs.add(path.parent)
-
-    for app_dir in app_dirs:
-        if not app_dir.is_dir():
-            continue
-
-        # drop leftover .tmp if any
-        for tmp in app_dir.glob("*.db.tmp"):
-            tmp.unlink(missing_ok=True)
-
-        try:
-            if app_dir.exists() and not any(app_dir.iterdir()):
-                app_dir.rmdir()
-        except OSError:
-            pass
-
-    apps_root = base / "db" / "apps"
-    if apps_root.is_dir():
-        try:
-            if not any(apps_root.iterdir()):
-                apps_root.rmdir()
-        except OSError:
-            pass
+    """no-op compatibility: open batch is already frozen away on flush"""
+    return
 
 
 def _discard_all_local_fragments(base_path: str | Path) -> None:
-    """Remove db/apps/* fragments (local helper; avoids import cycle with loop)."""
-    apps_root = Path(base_path) / "db" / "apps"
-    if not apps_root.is_dir():
-        return
-
-    for app_dir in list(apps_root.iterdir()):
-        if not (app_dir.is_dir() and app_dir.name.isdigit()):
-            continue
-
-        for path in app_dir.glob("*"):
-            if path.is_file():
-                path.unlink(missing_ok=True)
-
-        try:
-            app_dir.rmdir()
-        except OSError:
-            pass
+    discard_open_batch(base_path)
 
 
 def flush_batch(
@@ -166,50 +98,54 @@ def flush_batch(
     *,
     publish_if_empty: bool = False,
 ) -> bool:
-    """Merge pending fragments, then publish to Hub only when ``store`` is set.
+    """Finish open ``*.db.tmp`` if present, then publish when ``store`` is set.
 
-    Shared path for local and remote:
+    1. If a ``*.db.tmp`` has data, rename to ``*.db`` (write complete).
+    2. Pick the frozen ``*.db`` to publish (newly frozen or leftover).
+    3. If ``store`` is set and (we have a merge file **or** ``publish_if_empty``):
+       atomic Hub commit. On failure, leave ``*.db`` for retry (not renamed
+       back to ``.tmp`` — write phase already finished).
+    4. After success:
+       - **remote:** delete local ``*.db`` (Hub has it)
+       - **local:** keep ``*.db`` on disk
 
-    1. If there are pending fragments under ``db/apps/``, merge them into
-       ``db/merged/<ts>.db``.
-    2. If ``store`` is not None and (we merged **or** ``publish_if_empty``):
-       atomic Hub commit of info + checkpoint [+ merged file]. On failure,
-       leave fragments and merge file alone for retry.
-    3. After success (or immediately when local with no store):
-       - delete source fragments used in the merge
-       - **remote:** also delete the local merged file (Hub has it)
-       - **local:** keep the merged file on disk
-
-    Returns True if a merge and/or Hub publish happened.
+    Returns True if a freeze and/or Hub publish happened.
     """
     base = Path(base_path)
-    pending = list_pending_fragments(base)
+    had_tmp = open_batch_exists_with_data(base)
     merged_path: Path | None = None
 
-    if pending:
+    if had_tmp:
         merged_path = merge_pending_fragments(base)
-        if merged_path is None:
+        if merged_path is None and not publish_if_empty:
             return False
 
+    if merged_path is None:
+        frozen = list_frozen_batch_paths(base)
+        if frozen:
+            merged_path = frozen[-1]
+
     did_publish = False
+    had_merge = merged_path is not None and merged_path.is_file()
 
     if store is not None:
-        if pending or publish_if_empty:
+        if had_merge or publish_if_empty:
             try:
-                store.publish_merge_bundle(base, merged_path)
+                store.publish_merge_bundle(base, merged_path if had_merge else None)
             except Exception:
-                # Keep fragments and merge file for retry / local continue.
-                logger.info("publish_merge exception")
+                # leave *.db as-is for retry; write phase already done
+                logger.exception(
+                    "publish_merge failed; frozen batch kept at %s",
+                    merged_path,
+                )
                 raise
             did_publish = True
         else:
             return False
+    elif not had_tmp and not had_merge:
+        return False
 
-    if pending:
-        delete_fragment_paths(pending, base)
-
-    if store is not None and merged_path is not None and merged_path.is_file():
-        # Remote: Hub holds the merge; drop the local copy.
+    if store is not None and had_merge and merged_path is not None:
         merged_path.unlink(missing_ok=True)
         try:
             parent = merged_path.parent
@@ -217,30 +153,39 @@ def flush_batch(
                 parent.rmdir()
         except OSError:
             pass
+    elif had_merge and merged_path is not None:
+        logger.info("local batch kept at %s", merged_path)
 
-    elif merged_path is not None:
-        logger.info("local merge kept at %s", merged_path)
-
-    return bool(pending) or did_publish
+    return bool(had_tmp or had_merge) or did_publish
 
 
-# ---------------------------------------------------------------------------
-# Remote workspace reconciliation
-# ---------------------------------------------------------------------------
+def drop_local_merges_already_on_hub(store: HfStore, base_path: str | Path) -> int:
+    """delete local ``merged/*.db`` that already exist on the Hub (no download).
+
+    Returns number of local files removed.
+    """
+    removed = 0
+    for path in list_frozen_batch_paths(base_path):
+        repo_path = f"merged/{path.name}"
+        if store.file_exists(repo_path):
+            logger.info(
+                "local merge already on Hub; removing %s",
+                path.name,
+            )
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def _completed_set_from_checkpoint_path(path: Path) -> set[int]:
     if not path.is_file():
         return set()
-
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return set()
-
     if not isinstance(data, dict):
         return set()
-
     raw = data.get("completed_appids") or []
     try:
         return {int(x) for x in raw}
@@ -249,15 +194,14 @@ def _completed_set_from_checkpoint_path(path: Path) -> set[int]:
 
 
 def _appids_with_fragments(base_path: str | Path) -> set[int]:
-    out: set[int] = set()
+    """pending coverage: in-progress .tmp and finished local .db"""
+    return appids_pending_local(base_path)
 
-    for path in list_pending_fragments(base_path):
-        try:
-            out.add(int(path.parent.name))
-        except ValueError:
-            continue
 
-    return out
+def has_unpushed_local_merges(base_path: str | Path) -> bool:
+    return bool(list_frozen_batch_paths(base_path)) or open_batch_exists_with_data(
+        base_path
+    )
 
 
 def reconcile_remote_workspace(
@@ -270,19 +214,11 @@ def reconcile_remote_workspace(
 ) -> Literal["local", "hub"]:
     """Choose local vs Hub state when starting a remote run.
 
-    Rules (see design notes):
-
-    * Local **ahead** of Hub and every extra completed appid still has a
-      fragment on disk - keep local; do not re-crawl those apps.
-    * Local **equal** Hub - use Hub copy of info/checkpoint; delete orphan
-      fragments; no re-crawl. Everything local should be in Hub already.
-    * Local **behind** Hub - prefer Hub; discard local junk fragments.
-    * Local ahead but **any** extra completed appid lacks a fragment -
-      inconsistent - prefer Hub and re-do the open segment.
-
-    Zero-review completions (completed locally with no fragment) cannot be
-    distinguished from missing fragments; missing fragment for an extra
-    completed appid is treated as inconsistent (prefer Hub).
+    * Local **ahead** of Hub and every extra completed appid is present in the
+      open batch - keep local.
+    * Local **equal** Hub - use Hub; discard open batch orphans.
+    * Local **behind** or inconsistent (extra without rows) - prefer Hub;
+      discard open batch.
     """
     base = Path(base_path)
     info_local = base / "db" / "info" / "steam_apps_info.db"
@@ -294,6 +230,9 @@ def reconcile_remote_workspace(
     hub_dir.mkdir(parents=True, exist_ok=True)
     hub_info = hub_dir / "steam_apps_info.db"
     hub_ckpt = hub_dir / "checkpoint.json"
+
+    # drop local finished merges that already landed on Hub (existence only)
+    drop_local_merges_already_on_hub(store, base)
 
     store.download_file(INFO_DB_REPO_PATH, hub_info)
     store.download_file(CHECKPOINT_REPO_PATH, hub_ckpt)
@@ -308,44 +247,32 @@ def reconcile_remote_workspace(
     prefer: Literal["local", "hub"]
 
     if extra and not missing_frags:
-        # Local strictly ahead and fragments cover every extra appid.
         prefer = "local"
         logger.info(
             "reconcile: prefer local (local_completed=%s hub_completed=%s "
-            "pending_fragment_apps=%s)",
+            "pending_batch_apps=%s)",
             len(local_completed),
             len(hub_completed),
             len(frag_appids),
         )
-        # optional: drop local frags for apps already in hub completed (data lives in a
-        # published merge). skipping this is safe; a later flush may re-merge and upsert
         orphan_hub = frag_appids & hub_completed
         if orphan_hub:
             logger.info(
-                "reconcile: discarding leftover local fragments for hub-completed "
-                "appids=%s (optional; upsert would dedupe on re-merge)",
+                "reconcile: removing hub-completed appids from open batch "
+                "appids=%s (optional; upsert would dedupe on re-publish)",
                 sorted(orphan_hub),
             )
             for appid in orphan_hub:
-                app_dir = base / "db" / "apps" / str(appid)
-                if not app_dir.is_dir():
-                    continue
-                for path in app_dir.glob("*"):
-                    if path.is_file():
-                        path.unlink(missing_ok=True)
-                try:
-                    app_dir.rmdir()
-                except OSError:
-                    pass
+                delete_app_from_open_batch(base, appid)
 
     elif not extra and local_completed == hub_completed:
         prefer = "hub"
         if frag_appids:
             logger.info(
-                "reconcile: local=hub but orphan fragments for appids=%s; discarding",
+                "reconcile: local=hub but open batch has appids=%s; discarding",
                 sorted(frag_appids),
             )
-            _discard_all_local_fragments(base)
+            discard_open_batch(base)
         else:
             logger.info(
                 "reconcile: local=hub (completed=%s); using hub copy",
@@ -355,21 +282,20 @@ def reconcile_remote_workspace(
     elif missing_frags:
         prefer = "hub"
         logger.warning(
-            "reconcile: local ahead but missing fragments for appids=%s; "
+            "reconcile: local ahead but open batch missing appids=%s; "
             "prefer hub and redo open segment",
             sorted(missing_frags),
         )
-        _discard_all_local_fragments(base)
+        discard_open_batch(base)
     else:
-        # local behind or empty local
         prefer = "hub"
         if frag_appids:
             logger.info(
                 "reconcile: prefer hub (local behind or empty); "
-                "discarding local fragments appids=%s",
+                "discarding open batch appids=%s",
                 sorted(frag_appids),
             )
-            _discard_all_local_fragments(base)
+            discard_open_batch(base)
         else:
             logger.info(
                 "reconcile: prefer hub (local_completed=%s hub_completed=%s)",
@@ -389,7 +315,6 @@ def reconcile_remote_workspace(
         else:
             ckpt_local.unlink(missing_ok=True)
 
-    # Normalize checkpoint fields for this run (Hub copy or kept local).
     read_checkpoint(
         base,
         min_priority=min_priority,
@@ -408,7 +333,6 @@ def crawl_budget_allows_another_app(
     *,
     merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
 ) -> bool:
-    """False when remaining slice time is within the merge reserve."""
     if max_minutes is None:
         return True
 
@@ -434,9 +358,7 @@ def should_continue_after_merge(
     continue_threshold_minutes: float = DEFAULT_CONTINUE_THRESHOLD_MINUTES,
     merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
 ) -> bool:
-    """After a mid-run merge, only continue if leftover time is consequential."""
     rem = remaining_minutes(start_time, max_minutes)
-
     if rem is None:
         return True
 

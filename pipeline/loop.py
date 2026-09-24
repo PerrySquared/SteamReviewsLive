@@ -1,8 +1,8 @@
 """Core crawl loop: iterate apps and gather reviews for one app.
 
-Remote (batch) mode accumulates fragments locally and publishes only when:
+Remote (batch) mode writes into a single open merge file and publishes when:
 
-* pending fragment size exceeds 5 GiB, or
+* open batch size exceeds 5 GiB, or
 * the pipeline exits safely (drain or crawl budget reserved for merge).
 
 Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
@@ -29,7 +29,7 @@ from pipeline.batch_store import (
     DEFAULT_MERGE_RESERVE_MINUTES,
     crawl_budget_allows_another_app,
     flush_batch,
-    list_pending_fragments,
+    has_unpushed_local_merges,
     pending_exceeds_batch_limit,
     reconcile_remote_workspace,
     should_continue_after_merge,
@@ -59,7 +59,7 @@ class GatherResult:
     """Crawl outcome for one app."""
 
     trusted: bool
-    fragment_path: Path | None
+    wrote_batch_data: bool
     until_timestamp: int | None
     recent_reviews: list[dict]
     counted_this_run: int
@@ -102,6 +102,10 @@ async def iterate_over_apps(
             until_timestamp=until_timestamp_global,
             workspace=workspace,
         )
+        # local *.db left after a failed upload: retry before more crawling
+        if has_unpushed_local_merges(base_path):
+            logger.info("retrying publish of local finished merge(s) before crawl")
+            flush_batch(base_path, store=store)
 
     if clear_recent_entries:
         cleared = clear_recent_entries_for_apps(
@@ -150,8 +154,6 @@ async def iterate_over_apps(
                 break
 
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
-            discard_abandoned_fragment(appid, base_path)
-
             result = await gather_reviews_for_one_app(
                 appid,
                 base_path,
@@ -161,9 +163,6 @@ async def iterate_over_apps(
             )
 
             if not result.trusted:
-                # drop partial/aborted fragments so local mode does not keep
-                # orphans; remote start also reconciles, but same path is fine
-                discard_fragment_tree(appid, base_path)
                 continue
 
             # priority always: zero/no-new reviews = lowest priority
@@ -184,7 +183,7 @@ async def iterate_over_apps(
                 )
 
             # RecentEntry requires newest-review rows from this crawl
-            if result.fragment_path is not None and result.recent_reviews:
+            if result.wrote_batch_data and result.recent_reviews:
                 write_recent_entries(base_path, appid, result.recent_reviews)
 
             write_checkpoint(
@@ -195,23 +194,15 @@ async def iterate_over_apps(
                 workspace=workspace,
             )
 
-            # keep fragment; flush batch when size limit hit (local merge or remote publish)
-            if result.fragment_path is not None:
-                if not result.fragment_path.is_file():
-                    raise RuntimeError(
-                        f"trusted run missing fragment file (appid={appid})"
-                    )
-
+            if result.wrote_batch_data:
                 pending_giB = total_pending_fragment_bytes(base_path) / (1024**3)
-
                 logger.info(
-                    "appid=%s fragment kept (pending≈%.2f GiB)",
+                    "appid=%s written to open batch (pending≈%.2f GiB)",
                     appid,
                     pending_giB,
                 )
-
                 if pending_exceeds_batch_limit(base_path):
-                    logger.info("pending fragments exceed batch limit; flushing batch")
+                    logger.info("open batch exceeds size limit; flushing")
                     flush_batch(base_path, store=store)
 
                     if not should_continue_after_merge(
@@ -231,12 +222,10 @@ async def iterate_over_apps(
             budget_hit = True
             break
 
-    # safe exit: residual merge; remote always flushes so Hub sees final checkpoint/info
-    pending = list_pending_fragments(base_path)
-    if pending:
+    # safe exit: finish .tmp and/or retry publish of local *.db; remote also publishes checkpoint
+    if has_unpushed_local_merges(base_path):
         logger.info(
-            "safe exit: flushing %s pending fragment(s) (%.2f GiB)",
-            len(pending),
+            "safe exit: flushing open/frozen batch (pending_write≈%.2f GiB)",
             total_pending_fragment_bytes(base_path) / (1024**3),
         )
         flush_batch(base_path, store=store)
@@ -246,9 +235,17 @@ async def iterate_over_apps(
         flush_batch(base_path, store=store, publish_if_empty=True)
 
     # full iteration finished: completed_appids is only in-pass progress, not lifetime.
-    # clear, so the next initial/update run can revisit apps; unpushed work from a
-    # budget stop keeps completed_appids for continue_from_checkpoint
+    # clear so the next initial/update run can revisit apps; unpushed work from a
+    # budget stop keeps completed_appids for continue_from_checkpoint.
     if not budget_hit:
+        if has_unpushed_local_merges(base_path):
+            # write finished but Hub upload still pending — not a completed iteration
+            logger.warning(
+                "local merge still unpushed after safe exit; "
+                "keeping completed_appids and not marking fully drained"
+            )
+            return "runtime_budget_exceeded"
+
         _clear_completed_appids_after_successful_iteration(
             base_path,
             min_priority=min_priority,
@@ -299,7 +296,9 @@ async def gather_reviews_for_one_app(
     start_time: datetime,
     max_minutes: int | None,
 ) -> GatherResult:
-    """Crawl reviews into a local fragment."""
+    """Crawl reviews into the shared open merge batch."""
+    from db.open_batch import delete_app_from_open_batch
+
     recent_reviews: list[dict] = []
     until_timestamp = (
         until_timestamp_global
@@ -308,7 +307,6 @@ async def gather_reviews_for_one_app(
     )
     at_least_one_write = False
     priority_calculator = PriorityCalculator(appid, base_path)
-    fragment_path: Path | None = None
     counted_this_run = 0
     steam_total_this_run: int | None = None
     finish_reason: str | None = None
@@ -328,7 +326,6 @@ async def gather_reviews_for_one_app(
 
             at_least_one_write = True
 
-            # first page (cursor="*") for RecentEntry frontier later
             if not recent_reviews:
                 recent_reviews = page
 
@@ -336,18 +333,16 @@ async def gather_reviews_for_one_app(
         steam_total_this_run = crawler.steam_reviews_total
         finish_reason = crawler.finish_reason
 
-    if not at_least_one_write and writer.db_path.exists():
-        writer.db_path.unlink(missing_ok=True)
-    elif at_least_one_write:
-        fragment_path = writer.db_path
-
-    # trusted finish even with zero pages (no reviews / no new reviews) so the
-    # app is checkpointed and not retried forever this cadence
+    # trusted finish even with zero pages so the app is checkpointed
     trusted = finish_reason in TRUSTED_FINISH_REASONS
+
+    if not trusted and at_least_one_write:
+        delete_app_from_open_batch(base_path, appid)
+        at_least_one_write = False
 
     return GatherResult(
         trusted=trusted,
-        fragment_path=fragment_path if at_least_one_write else None,
+        wrote_batch_data=at_least_one_write,
         until_timestamp=until_timestamp,
         recent_reviews=recent_reviews,
         counted_this_run=counted_this_run,
@@ -358,32 +353,17 @@ async def gather_reviews_for_one_app(
 
 
 def discard_fragment_tree(appid: int, base_path: str | Path) -> None:
-    """Delete all fragment files for an app (including .db.tmp) and empty dir."""
-    fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
+    """Remove one app's rows from the open batch (untrusted / cleanup)."""
+    from db.open_batch import delete_app_from_open_batch
 
-    if not fragment_directory.is_dir():
-        return
-
-    for path in fragment_directory.glob("*"):
-        if path.is_file():
-            path.unlink(missing_ok=True)
-
-    try:
-        fragment_directory.rmdir()
-    except OSError:
-        pass
+    delete_app_from_open_batch(base_path, appid)
 
 
 def discard_all_local_fragments(base_path: str | Path) -> None:
-    """Remove any leftover db/apps/* fragments."""
-    apps_root = Path(base_path) / "db" / "apps"
+    """Remove the entire open batch."""
+    from db.open_batch import discard_open_batch
 
-    if not apps_root.is_dir():
-        return
-
-    for app_dir in apps_root.iterdir():
-        if app_dir.is_dir() and app_dir.name.isdigit():
-            discard_fragment_tree(int(app_dir.name), base_path)
+    discard_open_batch(base_path)
 
 
 def get_recent_timestamp(base_path: str | Path, appid: int):
@@ -423,12 +403,6 @@ def write_recent_entries(base_path: str | Path, appid: int, page: list[dict]):
             for review in recent_reviews
         )
         session.commit()
-
-
-def discard_abandoned_fragment(appid: int, base_path: str | Path) -> None:
-    fragment_directory = Path(base_path) / "db" / "apps" / str(appid)
-    for fragment_path in fragment_directory.glob("*.db.tmp"):
-        fragment_path.unlink(missing_ok=True)
 
 
 def _count_margin(expected: int) -> int:
@@ -516,5 +490,6 @@ def handle_runtime_limits(
     time_elapsed = datetime.now(UTC) - start_time
     if time_elapsed > timedelta(minutes=max_minutes):
         logger.info("appid=%s scheduled restart; exiting", appid)
-        discard_abandoned_fragment(appid, base_path)
+        # open-batch rows for this in-progress app are dropped via Writer/aexit
+        # or discard_fragment_tree; budget stop leaves trusted apps in the batch
         raise RunBudgetExceeded()

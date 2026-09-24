@@ -64,6 +64,30 @@ class HfStore:
             private=True,
         )
 
+    def file_exists(self, path_in_repo: str) -> bool:
+        """True if path exists on the Hub (metadata only, no file download)."""
+        try:
+            return bool(
+                self._api.file_exists(
+                    repo_id=self.repo_id,
+                    filename=path_in_repo,
+                    repo_type=self.repo_type,
+                )
+            )
+        except (EntryNotFoundError, RepositoryNotFoundError, OSError, ValueError):
+            return False
+        except Exception:
+            # older hub clients may lack file_exists
+            try:
+                self._api.get_paths_info(
+                    repo_id=self.repo_id,
+                    paths=[path_in_repo],
+                    repo_type=self.repo_type,
+                )
+                return True
+            except Exception:
+                return False
+
     def download_file(self, path_in_repo: str, local_path: Path) -> bool:
         """Download one file. Returns False if missing on the Hub."""
         local_path = Path(local_path)

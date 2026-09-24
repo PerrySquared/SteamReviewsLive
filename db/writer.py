@@ -1,4 +1,7 @@
-from datetime import UTC, datetime
+"""write review pages into the shared open merge batch (db/merged/open.db)"""
+
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Self
 
@@ -10,29 +13,38 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from db.open_batch import delete_app_from_open_batch, ensure_open_batch
 from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
 
 
 class Writer:
-    """Write review pages into a dated SQLite fragment under db/apps/<appid>/."""
+    """Write review pages into the open batch DB for one appid.
+
+    Pages are committed as they arrive. On context exit with an exception, or
+    when the caller discards an untrusted app, rows for this appid are removed
+    from the open batch.
+    """
 
     def __init__(
         self,
         appid_to_write: int,
         base_path: str | Path,
     ) -> None:
-        self.appid_to_write = str(appid_to_write)
-        self.reviews_db_path = Path(base_path) / "db" / "apps"
-        self._db_path: Path | None = None
-        self._temporary_db_path: Path | None = None
-        self.engine = self._get_engine(self.appid_to_write)
+        self.appid_to_write = int(appid_to_write)
+        self.base_path = Path(base_path)
+        self._db_path = ensure_open_batch(self.base_path)
+        self.engine = self._get_engine()
         self.session_factory = async_sessionmaker(
             bind=self.engine,
             expire_on_commit=False,
         )
         self.session: AsyncSession | None = None
+        self._wrote_rows = False
 
     async def __aenter__(self) -> Self:
+        # drop any leftover rows for this app from a prior aborted attempt
+        delete_app_from_open_batch(self.base_path, self.appid_to_write)
+
         async with self.engine.begin() as connection:
             await connection.run_sync(Model.metadata.create_all)
         self.session = self.session_factory()
@@ -42,40 +54,22 @@ class Writer:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         if self.session is not None:
             await self.session.close()
+
         await self.engine.dispose()
 
-        if self._temporary_db_path is None:
-            return
         if exc_type is not None:
-            self._temporary_db_path.unlink(missing_ok=True)
-        else:
-            assert self._db_path is not None
-            # replaces the suffix of the tmp file made by the engine to .db
-            # when a db fragment is fully complete
-            self._temporary_db_path.replace(self._db_path)
+            delete_app_from_open_batch(self.base_path, self.appid_to_write)
 
-    @property  # QOL property for db path access
+    @property
     def db_path(self) -> Path:
-        """Filesystem path of the SQLite fragment this Writer owns."""
-        if self._db_path is None:
-            raise RuntimeError("database path not available yet")
         return self._db_path
 
-    def _get_engine(self, appid_to_write: str) -> AsyncEngine:
-        fragment_time = datetime.now(UTC)
-        final_path = Path(
-            self.reviews_db_path,
-            appid_to_write,
-            f"{fragment_time:%Y%m%dT%H%M%SZ}.db",
-        )
-        temporary_path = final_path.with_suffix(".db.tmp")
+    @property
+    def wrote_data(self) -> bool:
+        return self._wrote_rows
 
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        self._db_path = final_path.resolve()
-        self._temporary_db_path = temporary_path.resolve()
-
-        url = f"sqlite+aiosqlite:///{self._temporary_db_path}"
-
+    def _get_engine(self) -> AsyncEngine:
+        url = f"sqlite+aiosqlite:///{self._db_path}"
         return create_async_engine(url)
 
     async def write_to_reviews_db(self, reviews_page: dict | list[dict]) -> None:
@@ -128,6 +122,8 @@ class Writer:
                 list(reactions.values()),
                 ["recommendationid", "reaction_type"],
             )
+
+        self._wrote_rows = True
 
     async def _upsert(
         self,
