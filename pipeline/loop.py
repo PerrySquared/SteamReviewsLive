@@ -237,8 +237,8 @@ async def iterate_over_apps(
     # clear so the next initial/update run can revisit apps; unpushed work from a
     # budget stop keeps completed_appids for continue_from_checkpoint.
     if not budget_hit:
-        if has_unpushed_local_merges(base_path):
-            # write finished but Hub upload still pending — not a completed iteration
+        if store is not None and has_unpushed_local_merges(base_path):
+            # remote only: write finished but Hub upload still pending
             logger.warning(
                 "local merge still unpushed after safe exit; keeping completed_appids and not marking fully drained"
             )
