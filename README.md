@@ -1,14 +1,14 @@
 # SteamReviewsLive
 
-Continuously crawl Steam store reviews into SQLite fragments, with optional Hugging Face remote storage and GitHub Actions scheduling.
+Continuously crawl Steam store reviews into open-batch SQLite files, with optional Hugging Face remote storage and GitHub Actions scheduling.
 
 ## How it works
 
 1. **PICS + Store API** maintain an app catalog in `steam_apps_info.db` (ids, types, release fields, priority).
-2. **Reviews crawl** walks the Steam `appreviews` API with `filter=recent`, page by page, into a per-app SQLite **fragment**.
+2. **Reviews crawl** walks the Steam `appreviews` API with `filter=recent`, page by page, into a shared open batch (`db/merged/<ts>.db.tmp`).
 3. **First pass** for an app goes from the newest review backward until the list ends. **Later passes** stop at a stored **RecentEntry** frontier (a few newest timestamps), so only new reviews are fetched.
-4. **Trusted finishes** (exhausted list or frontier hit) update priority, optional RunData, RecentEntry, and checkpoint. Aborts discard the partial fragment and leave the app for a later retry.
-5. **Remote mode** treats Hub as source of truth: pull `info` + checkpoint → work locally → one atomic commit per finished app (fragment + checkpoint + info). Failed publish does not mark the app done.
+4. **Trusted finishes** update priority, optional RunData, RecentEntry, and checkpoint. Aborts remove that app's rows from the open batch.
+5. **Remote mode** treats Hub as source of truth: pull `info` + checkpoint → work locally → atomic commit of checkpoint + info [+ frozen `merged/*.db`]. Failed publish leaves local `*.db` for retry.
 6. **Scheduling** runs PICS once per cadence, then review slices until the priority queue drains; budget hits continue from checkpoint without re-running PICS.
 
 ## Setup
@@ -33,7 +33,7 @@ python -m pipeline.cli --base-path . --workspace local \
 python -m pipeline.cli --base-path . --workspace local --appids 730,570
 ```
 
-Fragments land in `db/apps/<appid>/<timestamp>.db`. Metadata lives in `db/info/steam_apps_info.db`.
+Open batch: `db/merged/<ts>.db.tmp` → freeze to `*.db` on flush. Metadata: `db/info/steam_apps_info.db`.
 
 ## Remote (Hugging Face)
 
@@ -44,7 +44,7 @@ python -m pipeline.cli --base-path . --workspace remote \
   --hf-repo YOUR_USER/YOUR_DATASET --min-priority '0.001+unprioritized'
 ```
 
-Hub layout: `info/steam_apps_info.db`, `checkpoints/checkpoint.json`, `apps/<appid>/*.db`.
+Hub layout: `info/steam_apps_info.db`, `checkpoints/checkpoint.json`, `merged/<ts>.db`.
 
 Auth: `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`, or GitHub Actions OIDC (`permissions: id-token: write`).
 
@@ -58,13 +58,13 @@ Workflow: `.github/workflows/workflows.yml`.
 
 Scheduled cadences (weekly → yearly) use decreasing `min_priority` filters and `+unprioritized`. Continuations resume from the Hub checkpoint without re-running PICS.
 
-## Merge fragments
+## Combine published batches
 
 ```bash
-python -m db.merge_fragments --base-path . --output merged_reviews.db
+python -m db.combine_merged --base-path . --output all_reviews.db
 ```
 
-Upserts on `recommendationid` / `steamid` / etc. Later fragments win on conflict.
+Unions `db/merged/*.db` (or explicit paths). Upserts on `recommendationid` / `steamid` / etc.; later files win on conflict.
 
 ## Notes
 

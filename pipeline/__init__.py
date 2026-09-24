@@ -1,36 +1,38 @@
 """Reviews pipeline: queue selection, crawl loop, checkpointing, CLI.
 
 Supports two modes:
-- local  : everything stays on disk (info.db, checkpoint.json, db fragments)
-- remote : Hugging Face dataset is the source of truth (download → work → upload)
+- local  : everything stays on disk (info.db, checkpoint.json, open/frozen merge batches)
+- remote : Hugging Face dataset is the source of truth (reconcile → work → atomic publish)
+
+Reviews for all apps in a slice share one open merge batch under
+``db/merged/<ts>.db.tmp``. On flush the open file is renamed to ``*.db``
+(write complete). Remote publish commits info + checkpoint [+ every frozen
+``merged/*.db``] in one Hub transaction; failure leaves local ``*.db`` for
+retry. Successful remote publish deletes those local frozen files.
 
 # ------------------------------------------------------
 # Common steps (both local and remote)
 # ------------------------------------------------------
 
-1. Start pipeline with two arguments:
-    - mode: "local" | "remote"
+1. Start pipeline with:
+    - workspace: "local" | "remote"
     - min_priority: MinPriority
-        int                  → priority >= N (NULLs excluded)
-        "all"                → every app
-        "unprioritized"      → priority IS NULL only
-        "<float>+unprioritized"→ priority IS NULL OR priority >= N
+        int / float              → priority >= N (NULLs excluded)
+        "all"                    → every app
+        "unprioritized"          → priority IS NULL only
+        "<float>+unprioritized"  → priority IS NULL OR priority >= N
 
 2. Load current state
     - local  : read or create db/info/steam_apps_info.db and checkpoints/checkpoint.json
-    - remote : download info.db + checkpoint.json from Hugging Face
+    - remote : reconcile local vs Hub (prefer local only when strictly ahead and
+      open/frozen batches cover every extra completed appid; otherwise prefer Hub
+      and discard the open batch). Retry publish of any leftover local ``*.db``.
 
-3. Run apps info updater (PICS / info_fetcher) [github actions]
+3. Run apps info updater (PICS / info_fetcher) [github actions / separate job]
     - Fetch latest apps + DLC / create them from scratch
     - Upsert into info.db
-    - For every newly seen appid:
-        if release_date is present and release_date <= today:
-            set priority = high (e.g. 90)
-        else:
-            set priority depending on the time until release date
-    - Existing apps' priorities are recalculated
-    (seeding on insert is planned; until then use min_priority modes
-     that include NULLs for cold starts)
+    - New and existing apps get priority from release timing / recalculation
+    - Cold starts: use min_priority modes that include NULLs (e.g. ``0+unprioritized``)
 
 4. Load checkpoint
     - If checkpoint.min_priority != current min_priority (canonical str)
@@ -42,69 +44,78 @@ Supports two modes:
         checkpoint.completed_appids
     - Order by appid ASC
 
-6. For each app in the queue (until a global run cutoff, if set):
-    a. Remove any abandoned temporary fragment for this app
-    b. Determine the app-level dedupe frontier for this app:
-            the newest timestamp already present in that app's recent review cache,
-            if any
-    c. Crawl reviews until either:
-            - the global run cutoff timestamp is reached, or
-            - the app-level dedupe frontier is encountered, or
-            - no more pages / safety limits are reached
-    d. Pass the new reviews to writer.py (Writer class)
-        - Writer creates/appends the correct db fragment
-                (local path: db/apps/<appid>/<date>.db)
-        - If zero reviews were written, discard the empty fragment
-    e. Recalculate and write new priority for this app only
-                (observed rate, or 0.0 when no usable interval)
-    f. If any reviews were written, refresh recent-entry cache for info.db
-    g. Mark app as completed in checkpoint
-                (local: save / remote: upload checkpoint.json)
+6. For each app in the queue (until crawl budget reserve, if set):
+    a. Writer drops any leftover rows for this appid in the open batch
+    b. Dedupe frontier: newest RecentEntry timestamp for the app, unless
+       until_timestamp_global overrides
+    c. Crawl Steam appreviews (filter=recent) until:
+            - the global until_timestamp is reached, or
+            - the app RecentEntry frontier is reached, or
+            - pages/cursors are exhausted, or
+            - a non-trusted abort (cursor stuck/loop, fetch failure)
+    d. Writer upserts pages into the shared open batch
+            ``db/merged/<ts>.db.tmp`` (authors, games, reviews, hardware, reactions)
+    e. Trusted finish (exhausted_page / exhausted_cursor / frontier_reached):
+            - recalculate and write priority
+            - optional RunData when API total_reviews is present
+            - RecentEntry refresh when reviews were written
+            - checkpoint the appid
+            - zero-review trusted finish: record a games row so reconcile
+              treats the app as covered
+       Untrusted finish: delete this app's rows from the open batch
+    f. If open batch size >= limit (default 5 GiB), freeze ``*.db.tmp`` → ``*.db``
+       and (remote) publish; may stop the slice when remaining budget is low
 
     Notes on cutoffs:
         - until_timestamp_global is a job-wide limit applied across all apps;
-          it's not a per-app resume cursor.
-        - The app-level frontier is a soft dedupe boundary derived from the newest
-          timestamp already seen for that app; it's used only to stop pagination
-          once older reviews would be duplicated.
-        - Because the API is cursor-based rather than timestamp-resumable, there is
-          no exact per-app resume marker in the checkpoint.
+          it is not a per-app resume cursor.
+        - The app-level frontier is a soft dedupe boundary from RecentEntry;
+          it stops pagination before older reviews would duplicate.
+        - The API is cursor-based; checkpoint only records completed appids,
+          not a mid-app page cursor.
 
-7. If the job is about to hit time or max-apps limit: [to be implemented]
-    - Do not mark the interrupted app completed
-    - Exit; the next queue rebuild will retry it
+7. Crawl budget (max_minutes + merge_reserve_minutes):
+    - Do not start another app when remaining time is below the merge reserve
+    - In-progress app that hits max_minutes is not checkpointed; its open-batch
+      rows are dropped on Writer exit
+    - Safe exit always freezes any open batch with data and (remote) publishes
 
-8. If the queue is fully drained:
-    - Reset completed_appids only when clear_run is requested for the next run
+8. If the queue drains without a budget stop:
+    - Clear completed_appids for the next pass (in-pass progress only)
+    - Remote: publish the cleared checkpoint (and any remaining merges)
 
 # ---------------------------------------------------------------------------
 # Final storage actions
 # ---------------------------------------------------------------------------
 
 Local mode:
-     - info.db and checkpoint.json are already on disk → nothing more to do
-     - db fragments are already written by Writer
+     - info.db and checkpoint.json stay on disk
+     - freeze open ``*.db.tmp`` → ``*.db`` on flush; frozen files are kept
 
 Remote mode (Hugging Face):
-     - Upload the final info.db
-     - Upload the final checkpoint.json
-     - (db fragments were uploaded by the writer immediately after each app,
-         or uploaded in a final batch - choose one strategy and stay consistent)
+     - Atomic Hub commit: checkpoints/checkpoint.json + info/steam_apps_info.db
+       [+ merged/<ts>.db for each frozen batch]
+     - On success, delete local frozen ``*.db``
+     - On failure, leave ``*.db`` for retry on the next start
+
+Hub layout::
+
+    info/steam_apps_info.db
+    checkpoints/checkpoint.json
+    merged/<YYYYMMDDTHHMMSSZ>.db
 
 # ---------------------------------------------------------------------------
 # Notes
 # ---------------------------------------------------------------------------
 
-        - Priority is updated one-by-one right after a successful app crawl.
-            No separate recalculate-priorities job is required.
-        - writer.py owns all reviews-DB writing logic (db fragment naming,
-            schema, optional local cache, and in remote mode the HF upload of the fragment).
-        - There are two different cutoff concepts in play:
-            1. until_timestamp_global: a run-wide cap for all apps in the current batch
-            2. app recent-entry frontier: newest timestamp already observed for one app,
-               which is used as a dedupe boundary during pagination
-        - The app frontier is not a full per-app checkpoint cursor; it is a heuristic
-            used to stop paginating when old reviews would begin repeating.
+        - Priority is updated one-by-one right after a trusted app crawl.
+        - Writer owns open-batch writes; batch_store owns freeze, publish,
+          and local/Hub reconciliation.
+        - Two cutoff concepts:
+            1. until_timestamp_global: run-wide cap for every app in the slice
+            2. RecentEntry frontier: newest timestamps already seen for one app
+        - Combine published batches with ``python -m db.combine_merged``
+          (upsert on recommendationid / steamid / etc.; later files win).
         - Checkpoint format:
             {
                 "base_path": str,
