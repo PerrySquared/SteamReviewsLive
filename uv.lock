@@ -1068,7 +1068,7 @@ client = [
 ]
 
 [[package]]
-name = "steamreviewsdb"
+name = "SteamReviewsLive"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

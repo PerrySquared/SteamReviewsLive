@@ -49,8 +49,10 @@ class InfoFetcher:
         for attempt in range(1, max_attempts + 1):
             if client.anonymous_login() == EResult.OK:
                 return True
+
             self._log(f"anonymous login failed (attempt {attempt}), retrying…")
             time.sleep(5 * attempt)
+
         return False
 
     @staticmethod
@@ -61,6 +63,7 @@ class InfoFetcher:
             return None, None
 
         coming_soon_raw = release_data.get("coming_soon")
+
         if coming_soon_raw is None:
             coming_soon = None
         elif isinstance(coming_soon_raw, bool):
@@ -70,6 +73,7 @@ class InfoFetcher:
 
         raw = release_data.get("date")
         raw_clean = str(raw).strip() if raw is not None else None
+
         return coming_soon, raw_clean or None
 
     @staticmethod
@@ -77,6 +81,7 @@ class InfoFetcher:
         if value is None:
             return None
         value = value.strip()
+
         try:
             return max(0.0, float(value))
         except ValueError:
@@ -84,9 +89,12 @@ class InfoFetcher:
 
         try:
             retry_at = parsedate_to_datetime(value)
+
             if retry_at.tzinfo is None:
                 retry_at = retry_at.replace(tzinfo=UTC)
+
             return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -99,11 +107,15 @@ class InfoFetcher:
         for appid_str, data in (info.get("apps") or {}).items():
             common = data.get("common") or {}
             name = common.get("name")
+
             if not name:
                 continue
+
             app_type = str(common.get("type") or "unknown").lower()
+
             if app_type not in self.KEEP_TYPES:
                 continue
+
             found.append(
                 {
                     "appid": int(appid_str),
@@ -112,6 +124,7 @@ class InfoFetcher:
                     "release_state": common.get("releasestate"),
                 }
             )
+
         return found
 
     def probe_pics_and_store(
@@ -122,15 +135,15 @@ class InfoFetcher:
         ids: list[int],
     ) -> int:
         total = 0
+
         for i in range(0, len(ids), self.BATCH):
             chunk = ids[i : i + self.BATCH]
             entries = self.probe_pics(client, chunk)
             total += database.upsert_apps(session, entries)
             done = min(i + self.BATCH, len(ids))
-            self._log(
-                f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated"
-            )
+            self._log(f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated")
             time.sleep(self.BATCH_PAUSE)
+
         return total
 
     async def fetch_store_release_date(
@@ -140,6 +153,7 @@ class InfoFetcher:
     ) -> tuple[bool | None, str | None]:
         url = "https://store.steampowered.com/api/appdetails"
         rate_limit_attempt = 0
+
         while True:
             try:
                 async with http.get(
@@ -148,14 +162,14 @@ class InfoFetcher:
                 ) as response:
                     if response.status == 429:
                         rate_limit_attempt += 1
-                        retry_after = self.parse_retry_after(
-                            response.headers.get("Retry-After")
-                        )
+                        retry_after = self.parse_retry_after(response.headers.get("Retry-After"))
+
                         if retry_after is None:
                             retry_after = min(
                                 self.STORE_RETRY_DELAY * (2 ** (rate_limit_attempt - 1)),
                                 300.0,
                             )
+
                         body = " ".join((await response.text()).split())[:500]
                         headers = {
                             key: value
@@ -169,21 +183,27 @@ class InfoFetcher:
                                 "x-cache",
                             }
                         }
+
                         self._log(
                             f"store API 429 for {appid}; attempt={rate_limit_attempt}; "
                             f"waiting {retry_after:.1f}s; headers={headers}; body={body!r}"
                         )
+
                         await asyncio.sleep(retry_after)
                         continue
 
                     response.raise_for_status()
                     payload = await response.json(content_type=None)
                     result = payload.get(str(appid), {})
+
                     if not result.get("success"):
                         self._log(f"store API returned success=false for {appid}")
                         return None, None
+
                     data = result.get("data") or {}
+
                     return self.parse_release_date(data.get("release_date"))
+
             except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
                 self._log(f"store API error for {appid}: {exc}")
                 return None, None
@@ -199,24 +219,20 @@ class InfoFetcher:
 
         changed = 0
         timeout = aiohttp.ClientTimeout(total=self.STORE_TIMEOUT)
-        headers = {"User-Agent": "SteamReviewsLive/0.2"}
+        headers = {"User-Agent": "SteamReviewsLive/0.3"}
+
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
             with database.session() as session:
                 for index, appid in enumerate(appids, start=1):
-                    coming_soon, date_raw = await self.fetch_store_release_date(
-                        http, appid
-                    )
-                    if database.update_release_data(
-                        session, appid, coming_soon, date_raw
-                    ):
+                    coming_soon, date_raw = await self.fetch_store_release_date(http, appid)
+                    if database.update_release_data(session, appid, coming_soon, date_raw):
                         changed += 1
+
                     self._log(
-                        f"  Store: {index}/{len(appids)} appid={appid} "
-                        f"release={date_raw!r} coming_soon={coming_soon}"
+                        f"  Store: {index}/{len(appids)} appid={appid} release={date_raw!r} coming_soon={coming_soon}"
                     )
-                    await asyncio.sleep(
-                        self.STORE_DELAY + random.uniform(0.0, self.STORE_JITTER)
-                    )
+                    await asyncio.sleep(self.STORE_DELAY + random.uniform(0.0, self.STORE_JITTER))
+
         return changed
 
     def update(
@@ -238,29 +254,28 @@ class InfoFetcher:
         try:
             with database.session() as session:
                 meta = database.get_meta(session)
-
                 if meta.changenumber:
                     changes = client.get_changes_since(
                         meta.changenumber,
                         app_changes=True,
                         package_changes=False,
                     )
+
                     changed_ids = [change.appid for change in (changes.app_changes or [])]
+
                     if getattr(changes, "force_full_app_update", False):
                         self._log(
-                            "warning: changenumber too old, PICS demands a full "
-                            "update — re-run with scan_to to rebuild"
+                            "warning: changenumber too old, PICS demands a full update — re-run with scan_to to rebuild"
                         )
-                    self._log(
-                        f"incremental: {len(changed_ids)} changed apps since "
-                        f"changenumber {meta.changenumber}"
-                    )
+
+                    self._log(f"incremental: {len(changed_ids)} changed apps since changenumber {meta.changenumber}")
+
                     if changed_ids:
-                        upserted += self.probe_pics_and_store(
-                            session, database, client, changed_ids
-                        )
+                        upserted += self.probe_pics_and_store(session, database, client, changed_ids)
                     meta.changenumber = changes.current_change_number
+
                     session.commit()
+
                 else:
                     baseline = client.get_changes_since(
                         1,
@@ -274,14 +289,10 @@ class InfoFetcher:
                 if scan_to is not None and str(scan_to) not in ("0", ""):
                     auto = str(scan_to).lower() == "auto"
                     ceiling = 100_000_000 if auto else int(scan_to)
-                    start = (
-                        scan_from if scan_from is not None else int(meta.scanned_to) + 1
-                    )
-                    self._log(
-                        f"scanning ids from {start}"
-                        + (" until they run out" if auto else f" to {ceiling}")
-                    )
+                    start = scan_from if scan_from is not None else int(meta.scanned_to) + 1
+                    self._log(f"scanning ids from {start}" + (" until they run out" if auto else f" to {ceiling}"))
                     empty_streak = 0
+
                     for chunk_start in range(start, ceiling + 1, self.CHECKPOINT):
                         chunk_end = min(chunk_start + self.CHECKPOINT - 1, ceiling)
                         ids = list(range(chunk_start, chunk_end + 1))
@@ -289,10 +300,8 @@ class InfoFetcher:
                         upserted += count
                         meta.scanned_to = max(meta.scanned_to, chunk_end)
                         session.commit()
-                        self._log(
-                            f"checkpoint: scanned to {chunk_end} "
-                            f"({count} PICS rows changed)"
-                        )
+                        self._log(f"checkpoint: scanned to {chunk_end} ({count} PICS rows changed)")
+
                         if auto:
                             empty_streak = empty_streak + 1 if count == 0 else 0
                             if empty_streak >= 2:
@@ -307,19 +316,15 @@ class InfoFetcher:
                     start_appid=release_from,
                 )
                 release_appids = [int(app.appid) for app in release_apps]
-                self._log(
-                    f"release-date phase: {len(release_appids)} apps need Store API "
-                    f"data (scope={release_scope})"
-                )
+                self._log(f"release-date phase: {len(release_appids)} apps need Store API data (scope={release_scope})")
                 changenumber = meta.changenumber
                 scanned_to = meta.scanned_to
+
         finally:
             client.logout()
 
         try:
-            release_updated = asyncio.run(
-                self.update_release_dates(release_appids, database)
-            )
+            release_updated = asyncio.run(self.update_release_dates(release_appids, database))
             if vacuum_after:
                 database.vacuum()
             return {
@@ -330,6 +335,7 @@ class InfoFetcher:
                 "upserted": upserted,
                 "release_updated": release_updated,
             }
+
         finally:
             database.close()
 
@@ -338,10 +344,7 @@ def main(
     argv: list[str] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
-        description=(
-            "Fetch Steam games + DLC via anonymous PICS and "
-            "public Store release metadata."
-        )
+        description=("Fetch Steam games + DLC via anonymous PICS and public Store release metadata.")
     )
 
     parser.add_argument(
@@ -354,9 +357,7 @@ def main(
     parser.add_argument(
         "--scan-to",
         default=None,
-        help=(
-            "Bootstrap/backfill: 'auto' or an integer ceiling. Omit for incremental only."
-        ),
+        help=("Bootstrap/backfill: 'auto' or an integer ceiling. Omit for incremental only."),
     )
 
     parser.add_argument(
@@ -380,9 +381,7 @@ def main(
         help=("Release-date scope: unreleased (default), missing, or all."),
     )
 
-    parser.add_argument(
-        "--vacuum", action="store_true", help="Run SQLite VACUUM after update."
-    )
+    parser.add_argument("--vacuum", action="store_true", help="Run SQLite VACUUM after update.")
 
     parser.add_argument(
         "--workspace",
@@ -396,8 +395,7 @@ def main(
         type=str,
         default=None,
         help=(
-            "HF dataset repo for --workspace remote "
-            "(e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
+            "HF dataset repo for --workspace remote (e.g. user/steam-reviews-live). Auth via OIDC or HF_TOKEN env only."
         ),
     )
 
@@ -407,9 +405,7 @@ def main(
         store = None
         if args.workspace == "remote":
             if not args.hf_repo:
-                raise ValueError(
-                    "workspace='remote' requires --hf-repo user/dataset-name"
-                )
+                raise ValueError("workspace='remote' requires --hf-repo user/dataset-name")
             from pipeline.hf_store import HfStore
 
             store = HfStore(args.hf_repo)
