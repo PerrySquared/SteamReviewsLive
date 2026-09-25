@@ -1,75 +1,218 @@
 #!/usr/bin/env bash
 # =============================================================================
-# SteamReviewsLive - VPS deployment (remote workspace + Hugging Face)
+# SteamReviewsLive - deployment (remote workspace)
 # =============================================================================
-# BEFORE FIRST BOOT: fill every field marked  >>> FILL <<<
-# Then:
+# Config is collected interactively (or from env / existing env file).
+#
 #   chmod +x deploy/vps_deploy.sh
-#   ./deploy/vps_deploy.sh          # install + smoke (needs FILL vars)
-#   ./deploy/vps_deploy.sh --check  # only validate config / syntax
-#   ./deploy/vps_deploy.sh --smoke  # skip apt/git; run smoke crawl only
-#   ./deploy/vps_deploy.sh --crawl  # production-style crawl once
+#   ./deploy/vps_deploy.sh              # interactive setup + full install
+#   ./deploy/vps_deploy.sh --check      # interactive (or env) + validate + bash -n
+#   ./deploy/vps_deploy.sh --smoke      # remote smoke crawl
+#   ./deploy/vps_deploy.sh --crawl      # production crawl once
+#   ./deploy/vps_deploy.sh --verify-local
+#   ./deploy/vps_deploy.sh --systemd
+#
+# Non-interactive (CI / automation): export vars then:
+#   DEPLOY_NONINTERACTIVE=1 ./deploy/vps_deploy.sh --check
+# Required env: HF_TOKEN, HF_DATASET_REPO, STEAM_BASE, REPO_DIR
+# Optional: GIT_URL, MIN_PRIORITY, SMOKE_APPIDS, SMOKE_UNTIL_DAYS, RUN_USER
 # =============================================================================
 set -euo pipefail
 
-# -----------------------------------------------------------------------------
-# MUST FILL BEFORE BOOT - every >>>FILL_*<<< below (script exits if any remain)
-# -----------------------------------------------------------------------------
+# Defaults (empty = must come from env file, environment, or prompt)
+HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+HF_DATASET_REPO="${HF_DATASET_REPO:-}"
+STEAM_BASE="${STEAM_BASE:-}"
+REPO_DIR="${REPO_DIR:-}"
+GIT_URL="${GIT_URL:-skip}"
+RUN_USER="${RUN_USER:-${SUDO_USER:-${USER:-steamcrawl}}}"
+SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
+SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
+MIN_PRIORITY="${MIN_PRIORITY:-0.001+unprioritized}"
 
-# Hugging Face write token (fine-grained write on the dataset, or classic write)
-HF_TOKEN=">>>FILL_HF_TOKEN<<<"
-
-# Dataset repo id on the Hub, e.g. yourname/steam-reviews-live
-HF_DATASET_REPO=">>>FILL_HF_DATASET_REPO<<<"
-
-# Absolute path for db/, checkpoints/, runlog/ on this machine
-STEAM_BASE=">>>FILL_STEAM_BASE<<<"          # e.g. /home/ubuntu/data/steamreviews
-
-# Path to this repo on the VPS (directory that contains pipeline/, db/, pyproject.toml)
-REPO_DIR=">>>FILL_REPO_DIR<<<"              # e.g. /home/ubuntu/apps/SteamReviewsLive
-
-# Optional: git URL to clone if REPO_DIR is empty / missing
-# Leave as >>>FILL<<< to skip clone (you must copy the tree yourself)
-GIT_URL=">>>FILL_GIT_URL_OR_SKIP<<<"        # e.g. https://github.com/you/SteamReviewsLive.git  or  skip
-
-# Linux user that will own data + run crawls (usually your login)
-RUN_USER="${SUDO_USER:-${USER:-steamcrawl}}"
-
-# Smoke-test appids (small list) and how far back to crawl (days)
-SMOKE_APPIDS="40,60,100"
-SMOKE_UNTIL_DAYS=30
-
-# Production queue filter for --crawl
-MIN_PRIORITY="0.001+unprioritized"
-
-# -----------------------------------------------------------------------------
-# helpers
-# -----------------------------------------------------------------------------
+# Env file written by this script (chmod 600); also read on later runs
+ENV_FILE="${STEAMREVIEWS_ENV_FILE:-$HOME/.config/steamreviews.env}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
 
+is_placeholder() {
+  local val="${1:-}"
+  [[ -z "$val" || "$val" == *">>>"* || "$val" == *"FILL"* ]]
+}
+
+# load prior deploy env if present (does not override already-exported vars)
+load_env_file() {
+  local f="${1:-$ENV_FILE}"
+  if [[ -f "$f" ]]; then
+    info "loading $f"
+    set -a
+    # shellcheck source=/dev/null
+    source "$f"
+    set +a
+    HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+    HF_DATASET_REPO="${HF_DATASET_REPO:-}"
+    STEAM_BASE="${STEAM_BASE:-}"
+    REPO_DIR="${REPO_DIR:-}"
+    GIT_URL="${GIT_URL:-skip}"
+    MIN_PRIORITY="${MIN_PRIORITY:-0.001+unprioritized}"
+    SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
+    SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
+  fi
+}
+
+prompt_var() {
+  # prompt_var NAME "Help text" [default] [--secret]
+  local name="$1" help="$2" default="${3:-}" secret=0
+  if [[ "${4:-}" == "--secret" ]]; then
+    secret=1
+  fi
+  local current="${!name:-}"
+  if ! is_placeholder "$current"; then
+    if [[ "$secret" -eq 1 ]]; then
+      info "$name already set (hidden)"
+    else
+      info "$name=$current (from env/file; Enter keeps)"
+    fi
+    local reply
+    if [[ "$secret" -eq 1 ]]; then
+      read -r -s -p "  $name [Enter=keep existing]: " reply
+      echo
+    else
+      read -r -p "  $name [$current]: " reply
+    fi
+    if [[ -n "$reply" ]]; then
+      printf -v "$name" '%s' "$reply"
+    fi
+    return
+  fi
+
+  echo
+  echo "  $help"
+  local reply
+  if [[ "$secret" -eq 1 ]]; then
+    while true; do
+      read -r -s -p "  $name: " reply
+      echo
+      if [[ -n "$reply" ]]; then
+        printf -v "$name" '%s' "$reply"
+        break
+      fi
+      echo "  (required)"
+    done
+  else
+    while true; do
+      if [[ -n "$default" ]]; then
+        read -r -p "  $name [$default]: " reply
+        reply="${reply:-$default}"
+      else
+        read -r -p "  $name: " reply
+      fi
+      if [[ -n "$reply" ]]; then
+        printf -v "$name" '%s' "$reply"
+        break
+      fi
+      echo "  (required)"
+    done
+  fi
+}
+
+interactive_setup() {
+  local need_hf="${1:-1}"  # 0 = skip HF token (local verify)
+
+  if [[ "${DEPLOY_NONINTERACTIVE:-0}" == "1" ]]; then
+    info "DEPLOY_NONINTERACTIVE=1 — skipping prompts"
+    return
+  fi
+
+  if [[ ! -t 0 ]]; then
+    info "stdin is not a TTY — using env / env file only"
+    return
+  fi
+
+  echo
+  echo "────────────────────────────────────────────────────────"
+  echo " SteamReviewsLive deploy — interactive setup"
+  echo " Secrets go to $ENV_FILE (chmod 600) when you save."
+  echo "────────────────────────────────────────────────────────"
+
+  local default_repo default_base
+  default_repo="$(pwd)"
+  if [[ -f "$default_repo/pyproject.toml" && -d "$default_repo/pipeline" ]]; then
+    :
+  else
+    default_repo="${HOME}/apps/SteamReviewsLive"
+  fi
+  default_base="${HOME}/data/steamreviews"
+
+  prompt_var REPO_DIR \
+    "Path to this repo (directory with pipeline/, db/, pyproject.toml)" \
+    "$default_repo"
+
+  prompt_var STEAM_BASE \
+    "Data directory for db/, checkpoints/, runlog/" \
+    "$default_base"
+
+  prompt_var HF_DATASET_REPO \
+    "Hugging Face dataset id (user/dataset-name)" \
+    ""
+
+  if [[ "$need_hf" == "1" ]]; then
+    prompt_var HF_TOKEN \
+      "Hugging Face write token (input hidden; fine-grained write on the dataset)" \
+      "" \
+      --secret
+  fi
+
+  prompt_var GIT_URL \
+    "Git clone URL if REPO_DIR is missing, or 'skip' if code is already there" \
+    "${GIT_URL:-skip}"
+
+  prompt_var MIN_PRIORITY \
+    "Production --min-priority filter" \
+    "${MIN_PRIORITY:-0.001+unprioritized}"
+
+  prompt_var SMOKE_APPIDS \
+    "Comma-separated appids for smoke test" \
+    "${SMOKE_APPIDS:-40,60,100}"
+
+  echo
+  info "setup complete (token not echoed)"
+}
+
 need_fill() {
   local name="$1" val="$2"
-  if [[ -z "$val" || "$val" == *">>>"* || "$val" == *"FILL"* ]]; then
-    die "config field $name is not set (still a >>> FILL <<< placeholder)"
+  if is_placeholder "$val"; then
+    die "config field $name is not set (export it, use env file, or run interactively on a TTY)"
   fi
 }
 
 validate_config() {
-  need_fill HF_TOKEN "$HF_TOKEN"
+  local need_hf="${1:-1}"
   need_fill HF_DATASET_REPO "$HF_DATASET_REPO"
   need_fill STEAM_BASE "$STEAM_BASE"
   need_fill REPO_DIR "$REPO_DIR"
-  if [[ "$GIT_URL" == *">>>"* ]]; then
-    info "GIT_URL left as placeholder — will not clone; REPO_DIR must already exist"
+  if [[ "$need_hf" == "1" ]]; then
+    need_fill HF_TOKEN "$HF_TOKEN"
+    if [[ "$HF_TOKEN" != hf_* ]]; then
+      echo "WARNING: HF_TOKEN does not start with hf_ — double-check the token" >&2
+    fi
   fi
   if [[ "$HF_DATASET_REPO" != */* ]]; then
     die "HF_DATASET_REPO must look like user/dataset (got: $HF_DATASET_REPO)"
   fi
-  if [[ "$HF_TOKEN" != hf_* ]]; then
-    echo "WARNING: HF_TOKEN does not start with hf_ — double-check the token" >&2
+  if is_placeholder "$GIT_URL"; then
+    GIT_URL="skip"
   fi
+}
+
+# Resolve config: env file -> interactive -> validate
+resolve_config() {
+  local need_hf="${1:-1}"
+  load_env_file
+  interactive_setup "$need_hf"
+  # ENV_FILE path may depend on HOME only; STEAM_BASE is data root
+  validate_config "$need_hf"
 }
 
 export_env() {
@@ -77,6 +220,7 @@ export_env() {
   export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
   export HF_DATASET_REPO
   export STEAM_BASE
+  export REPO_DIR
 }
 
 activate_venv() {
@@ -103,7 +247,7 @@ ensure_repo() {
     info "repo already present at $REPO_DIR"
     return
   fi
-  if [[ "$GIT_URL" == *">>>"* || "$GIT_URL" == "skip" ]]; then
+  if [[ "$GIT_URL" == "skip" ]] || is_placeholder "$GIT_URL"; then
     die "REPO_DIR incomplete and GIT_URL not set — clone manually or set GIT_URL"
   fi
   info "cloning $GIT_URL -> $REPO_DIR"
@@ -124,39 +268,40 @@ setup_python() {
     source .venv/bin/activate
     pip install -U pip
     if [[ -f pyproject.toml ]]; then
-      pip install -e . 2>/dev/null || pip install \
-        "aiohttp>=3.14" "aiosqlite>=0.21" "huggingface-hub>=0.20" \
-        "sqlalchemy>=2.0" "python-dotenv>=1.0" "tqdm>=4.66" \
-        "protobuf>=3.20,<4" || true
-      # steam client optional for full PICS; reviews crawl needs the rest
-      pip install "aiohttp>=3.14" "aiosqlite>=0.21" "huggingface-hub>=0.20" \
-        "sqlalchemy>=2.0" "tqdm>=4.66" "python-dotenv>=1.0" || die "pip install failed"
+      pip install -e . || pip install aiohttp aiosqlite "huggingface-hub" sqlalchemy python-dotenv tqdm "protobuf>=3.20,<4"
+    else
+      pip install aiohttp aiosqlite "huggingface-hub" sqlalchemy python-dotenv tqdm "protobuf>=3.20,<4"
     fi
   fi
 }
 
 setup_workspace() {
-  info "workspace directories under $STEAM_BASE"
-  mkdir -p "$STEAM_BASE"/{db/info,db/merged,checkpoints,runlog/logs}
+  info "workspace dirs under $STEAM_BASE"
+  mkdir -p "$STEAM_BASE/db/info" "$STEAM_BASE/db/merged" "$STEAM_BASE/checkpoints"
+  mkdir -p "$STEAM_BASE/runlog/logs" 2>/dev/null || true
 }
 
 write_env_file() {
-  local envf="$HOME/.config/steamreviews.env"
-  info "writing $envf (chmod 600)"
-  mkdir -p "$(dirname "$envf")"
+  local dest="${ENV_FILE}"
+  mkdir -p "$(dirname "$dest")"
   umask 077
-  cat >"$envf" <<EOF
+  cat >"$dest" <<EOF
 # generated by deploy/vps_deploy.sh — do not commit
 export HF_TOKEN=${HF_TOKEN}
 export HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
 export HF_DATASET_REPO=${HF_DATASET_REPO}
 export STEAM_BASE=${STEAM_BASE}
+export REPO_DIR=${REPO_DIR}
+export MIN_PRIORITY=${MIN_PRIORITY}
+export SMOKE_APPIDS=${SMOKE_APPIDS}
+export SMOKE_UNTIL_DAYS=${SMOKE_UNTIL_DAYS}
 EOF
-  chmod 600 "$envf"
+  chmod 600 "$dest"
+  info "wrote $dest (chmod 600)"
 }
 
 create_hf_dataset() {
-  info "ensure HF dataset exists: $HF_DATASET_REPO"
+  info "ensuring HF dataset exists: $HF_DATASET_REPO"
   activate_venv
   export_env
   python - <<'PY'
@@ -165,17 +310,17 @@ from huggingface_hub import HfApi
 repo = os.environ["HF_DATASET_REPO"]
 api = HfApi(token=os.environ.get("HF_TOKEN"))
 api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, private=True)
-print("dataset ok:", repo)
+print("ok", repo)
 PY
 }
 
 run_smoke() {
-  info "smoke crawl (remote) appids=$SMOKE_APPIDS"
+  local until
+  until=$(( $(date +%s) - SMOKE_UNTIL_DAYS * 86400 ))
+  info "smoke crawl appids=$SMOKE_APPIDS until=$until"
   activate_venv
   export_env
   cd "$REPO_DIR"
-  local until
-  until=$(( $(date +%s) - SMOKE_UNTIL_DAYS * 86400 ))
   python -m pipeline.cli \
     --base-path "$STEAM_BASE" \
     --workspace remote \
@@ -212,7 +357,7 @@ Wants=network-online.target
 Type=oneshot
 User=${RUN_USER}
 WorkingDirectory=${REPO_DIR}
-EnvironmentFile=-/home/${RUN_USER}/.config/steamreviews.env
+EnvironmentFile=-${ENV_FILE}
 ExecStart=${REPO_DIR}/.venv/bin/python -m pipeline.cli \\
   --base-path ${STEAM_BASE} \\
   --workspace remote \\
@@ -247,29 +392,24 @@ MODE="${1:-all}"
 
 case "$MODE" in
   --check|check)
-    validate_config
+    resolve_config 1
     info "config OK"
     bash -n "$0"
     info "script syntax OK"
     ;;
   --smoke|smoke)
-    validate_config
+    resolve_config 1
     setup_workspace
     write_env_file
     run_smoke
     ;;
   --crawl|crawl)
-    validate_config
+    resolve_config 1
+    export_env
     run_crawl
     ;;
   --verify-local|verify-local)
-    # no HF token required: local workspace smoke using REPO_DIR only
-    need_fill REPO_DIR "$REPO_DIR"
-    if [[ "$STEAM_BASE" == *">>>"* ]]; then
-      STEAM_BASE="$(mktemp -d /tmp/steamreviews_verify.XXXXXX)"
-      info "using temp STEAM_BASE=$STEAM_BASE"
-    fi
-    need_fill STEAM_BASE "$STEAM_BASE"
+    resolve_config 0
     setup_workspace
     activate_venv 2>/dev/null || setup_python
     activate_venv
@@ -285,11 +425,12 @@ case "$MODE" in
     info "local verify finished under $STEAM_BASE"
     ;;
   --systemd|systemd)
-    validate_config
+    resolve_config 1
+    write_env_file
     install_systemd_unit
     ;;
   all|"")
-    validate_config
+    resolve_config 1
     install_system_packages
     ensure_repo
     setup_python
@@ -297,11 +438,11 @@ case "$MODE" in
     write_env_file
     create_hf_dataset
     install_systemd_unit
-    info "deploy complete. Next: run smoke with: $0 --smoke"
+    info "deploy complete. Next: $0 --smoke"
     info "Then production: $0 --crawl  (or enable systemd timer)"
     ;;
   -h|--help|help)
-    sed -n '2,15p' "$0"
+    sed -n '2,22p' "$0"
     ;;
   *)
     die "unknown mode: $MODE (use all|check|smoke|crawl|verify-local|systemd|help)"
