@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         dest="max_minutes",
         default=350,
-        help="Stop between apps after this many minutes (default: 350).",
+        help="Optional wall-clock limit: stop starting new apps after this many minutes (default: 350). Safe-exit freeze/publish still runs after the loop.",
     )
     parser.add_argument(
         "--hf-repo",
@@ -101,23 +101,6 @@ def main(argv: list[str] | None = None) -> int:
             "Without --until-timestamp this forces a full reviews fetch from the "
             "API head for affected apps (still limited by filter=recent). "
             "With --appids, only those apps are cleared; otherwise all apps."
-        ),
-    )
-    parser.add_argument(
-        "--merge-reserve-minutes",
-        type=float,
-        default=15.0,
-        help=(
-            "Stop starting new apps this many minutes before max-minutes so residual merge can finish (default: 15)."
-        ),
-    )
-    parser.add_argument(
-        "--continue-threshold-minutes",
-        type=float,
-        default=60.0,
-        help=(
-            "After a mid-run batch merge, only keep crawling if at least this "
-            "many minutes of budget remain (default: 60)."
         ),
     )
     parser.add_argument(
@@ -145,8 +128,6 @@ def main(argv: list[str] | None = None) -> int:
                 set_appid_list=args.appids,
                 max_minutes=args.max_minutes,
                 hf_repo=args.hf_repo,
-                merge_reserve_minutes=args.merge_reserve_minutes,
-                continue_threshold_minutes=args.continue_threshold_minutes,
             )
         )
         # clean = queue fully drained with no budget stop or hard error

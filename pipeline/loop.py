@@ -3,7 +3,7 @@
 Remote (batch) mode writes into a single open merge file and publishes when:
 
 * open batch size exceeds 5 GiB, or
-* the pipeline exits safely (drain or crawl budget reserved for merge).
+* the pipeline exits safely (drain or max_minutes budget).
 
 Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
 """
@@ -25,14 +25,11 @@ from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
 from pipeline.batch_store import (
-    DEFAULT_CONTINUE_THRESHOLD_MINUTES,
-    DEFAULT_MERGE_RESERVE_MINUTES,
     crawl_budget_allows_another_app,
     flush_batch,
     has_unpushed_local_merges,
     pending_exceeds_batch_limit,
     reconcile_remote_workspace,
-    should_continue_after_merge,
     total_pending_fragment_bytes,
 )
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
@@ -77,8 +74,6 @@ async def iterate_over_apps(
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
-    merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
-    continue_threshold_minutes: float = DEFAULT_CONTINUE_THRESHOLD_MINUTES,
 ) -> str:
     start_time = datetime.now(UTC)
     store: HfStore | None = None
@@ -134,15 +129,11 @@ async def iterate_over_apps(
     budget_hit = False
     for appid in appid_list:
         try:
-            # reserve tail of the slice for merge; do not start an app we cannot finish + merge
-            if not crawl_budget_allows_another_app(
-                start_time,
-                max_minutes,
-                merge_reserve_minutes=merge_reserve_minutes,
-            ):
+            # optional wall-clock budget: do not start another app past max_minutes
+            if not crawl_budget_allows_another_app(start_time, max_minutes):
                 logger.info(
-                    "crawl budget reserve hit (merge_reserve=%s min); stopping before appid=%s",
-                    merge_reserve_minutes,
+                    "crawl budget hit (max_minutes=%s); stopping before appid=%s",
+                    max_minutes,
                     appid,
                 )
                 budget_hit = True
@@ -206,16 +197,6 @@ async def iterate_over_apps(
                 if pending_exceeds_batch_limit(base_path):
                     logger.info("open batch exceeds size limit; flushing")
                     flush_batch(base_path, store=store)
-
-                    if not should_continue_after_merge(
-                        start_time,
-                        max_minutes,
-                        continue_threshold_minutes=continue_threshold_minutes,
-                        merge_reserve_minutes=merge_reserve_minutes,
-                    ):
-                        logger.info("after merge, remaining budget below continue threshold; ending slice")
-                        budget_hit = True
-                        break
 
         except RunBudgetExceeded:
             budget_hit = True

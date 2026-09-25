@@ -41,9 +41,6 @@ from pipeline.queue import MinPriority
 logger = logging.getLogger(__name__)
 
 FRAGMENT_BATCH_BYTES = int(os.environ.get("FRAGMENT_BATCH_BYTES", str(5 * 1024**3)))
-DEFAULT_MERGE_RESERVE_MINUTES = 15
-DEFAULT_CONTINUE_THRESHOLD_MINUTES = 60
-
 MERGED_DIR_NAME = "merged"
 
 
@@ -299,16 +296,18 @@ def reconcile_remote_workspace(
 def crawl_budget_allows_another_app(
     start_time: datetime,
     max_minutes: int | None,
-    *,
-    merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
 ) -> bool:
+    """True if another app may be started under the optional wall-clock budget.
+
+    Open-batch writes happen continuously; there is no separate merge phase to
+    reserve time for. When max_minutes is set, stop starting apps once elapsed
+    reaches the limit (safe-exit freeze/publish still runs after the loop).
+    """
     if max_minutes is None:
         return True
 
     elapsed = (datetime.now(UTC) - start_time).total_seconds() / 60.0
-    remaining = max_minutes - elapsed
-
-    return remaining >= merge_reserve_minutes
+    return elapsed < max_minutes
 
 
 def remaining_minutes(start_time: datetime, max_minutes: int | None) -> float | None:
@@ -316,19 +315,4 @@ def remaining_minutes(start_time: datetime, max_minutes: int | None) -> float | 
         return None
 
     elapsed = (datetime.now(UTC) - start_time).total_seconds() / 60.0
-
     return max_minutes - elapsed
-
-
-def should_continue_after_merge(
-    start_time: datetime,
-    max_minutes: int | None,
-    *,
-    continue_threshold_minutes: float = DEFAULT_CONTINUE_THRESHOLD_MINUTES,
-    merge_reserve_minutes: float = DEFAULT_MERGE_RESERVE_MINUTES,
-) -> bool:
-    rem = remaining_minutes(start_time, max_minutes)
-    if rem is None:
-        return True
-
-    return rem >= max(continue_threshold_minutes, merge_reserve_minutes)
