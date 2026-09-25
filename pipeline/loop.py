@@ -34,6 +34,11 @@ from pipeline.batch_store import (
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
 from pipeline.hf_store import HfStore
 from pipeline.queue import MinPriority, get_filtered_appids
+from pipeline.steam_maintenance import (
+    MaintenanceWindow,
+    default_window,
+    effective_max_minutes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +78,31 @@ async def iterate_over_apps(
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
+    align_to_steam_maintenance: bool = True,
+    steam_maintenance_window: MaintenanceWindow | None = None,
+    steam_maint_margin_minutes: float = 30.0,
+    pics_reserve_minutes: float = 0.0,
 ) -> str:
     start_time = datetime.now(UTC)
     store: HfStore | None = None
+    maint_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
+
+    if align_to_steam_maintenance:
+        capped = effective_max_minutes(
+            max_minutes,
+            margin_minutes=steam_maint_margin_minutes,
+            pics_reserve_minutes=pics_reserve_minutes,
+            now=start_time,
+            window=maint_window,
+        )
+        logger.info(
+            "steam maintenance alignment: requested_max_minutes=%s effective_max_minutes=%s (margin=%s pics_reserve=%s)",
+            max_minutes,
+            capped,
+            steam_maint_margin_minutes,
+            pics_reserve_minutes,
+        )
+        max_minutes = capped
 
     if workspace == "remote":
         if not hf_repo:
@@ -429,7 +456,16 @@ def clear_recent_entries_for_apps(
         return int(cast(CursorResult[Any], result).rowcount or 0)
 
 
-def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: int) -> None:
+def handle_runtime_limits(
+    start_time: datetime,
+    max_minutes: int | None,
+    appid: int,
+) -> None:
+    """Stop cleanly when the wall-clock budget is exhausted.
+
+    Incomplete in-progress app rows are dropped via Writer/aexit; trusted apps
+    already in the open batch are kept for safe-exit freeze/publish.
+    """
     if max_minutes is None:
         return
 
@@ -440,5 +476,4 @@ def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: 
             appid,
             max_minutes,
         )
-        # in-progress app rows dropped via Writer/aexit; trusted apps stay in open batch
         raise RunBudgetExceeded()
