@@ -39,10 +39,6 @@ _run_log_path: Path | None = None
 _run_file_handler: logging.Handler | None = None
 
 
-def get_run_log_path() -> Path | None:
-    return _run_log_path
-
-
 def setup_logging(
     level: int | str = logging.INFO,
     *,

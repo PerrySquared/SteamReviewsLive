@@ -39,16 +39,16 @@ from pipeline.queue import MinPriority
 
 logger = logging.getLogger(__name__)
 
-FRAGMENT_BATCH_BYTES = int(os.environ.get("FRAGMENT_BATCH_BYTES", str(5 * 1024**3)))
+OPEN_BATCH_BYTES = int(os.environ.get("OPEN_BATCH_BYTES", str(5 * 1024**3)))
 MERGED_DIR_NAME = "merged"
 
 
-def total_pending_fragment_bytes(base_path: str | Path) -> int:
+def total_pending_batch_bytes(base_path: str | Path) -> int:
     return open_batch_size_bytes(base_path) if open_batch_exists_with_data(base_path) else 0
 
 
 def pending_exceeds_batch_limit(base_path: str | Path) -> bool:
-    return total_pending_fragment_bytes(base_path) >= FRAGMENT_BATCH_BYTES
+    return total_pending_batch_bytes(base_path) >= OPEN_BATCH_BYTES
 
 
 def flush_batch(

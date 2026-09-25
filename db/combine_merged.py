@@ -124,24 +124,18 @@ def discover_merged_batches(base_path: Path) -> list[Path]:
     root = base_path / "db" / "merged"
     if not root.is_dir():
         return []
+
     return sorted(p for p in root.glob("*.db") if p.is_file() and not p.name.endswith(".tmp"))
-
-
-def discover_fragments(
-    base_path: Path,
-    *,
-    appids: set[int] | None = None,
-) -> list[Path]:
-    """Alias for discover_merged_batches (appids ignored)."""
-    return discover_merged_batches(base_path)
 
 
 def _create_empty_output(path: Path) -> None:
     if path.exists():
         path.unlink()
+
     path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(f"sqlite:///{path}")
     Model.metadata.create_all(engine)
+
     engine.dispose()
 
 
@@ -154,6 +148,7 @@ def _fragment_review_count(path: Path) -> int:
         eng = _engine_for(path)
         with Session(eng) as session:
             n = session.scalar(select(func.count()).select_from(Review))
+
         eng.dispose()
 
         return int(n or 0)
@@ -166,11 +161,14 @@ def plan_fragments(paths: Sequence[Path]) -> list[tuple[Path, int, int]]:
     planned: list[tuple[Path, int, int]] = []
     for path in paths:
         n = _fragment_review_count(path)
+
         try:
             size = path.stat().st_size
         except OSError:
             size = 0
+
         planned.append((path, n, size))
+
     return planned
 
 
@@ -378,7 +376,6 @@ def main(argv: list[str] | None = None) -> int:
         stats.get("reviews", 0),
         output,
     )
-
     return 0
 
 

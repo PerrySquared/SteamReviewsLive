@@ -29,7 +29,7 @@ from pipeline.batch_store import (
     has_unpushed_local_merges,
     pending_exceeds_batch_limit,
     reconcile_remote_workspace,
-    total_pending_fragment_bytes,
+    total_pending_batch_bytes,
 )
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
 from pipeline.hf_store import HfStore
@@ -129,7 +129,7 @@ async def iterate_over_apps(
     for appid in appid_list:
         try:
             # wall-clock budget: refuse to start / continue this app past max_minutes
-            handle_runtime_limits(start_time, max_minutes, appid, base_path)
+            handle_runtime_limits(start_time, max_minutes, appid)
             result = await gather_reviews_for_one_app(
                 appid,
                 base_path,
@@ -178,7 +178,7 @@ async def iterate_over_apps(
                 record_app_in_open_batch(base_path, appid)
 
             if result.wrote_batch_data:
-                pending_giB = total_pending_fragment_bytes(base_path) / (1024**3)
+                pending_giB = total_pending_batch_bytes(base_path) / (1024**3)
                 logger.info(
                     "appid=%s written to open batch (pending≈%.2f GiB)",
                     appid,
@@ -196,7 +196,7 @@ async def iterate_over_apps(
     if has_unpushed_local_merges(base_path):
         logger.info(
             "safe exit: flushing open/frozen batch (pending_write≈%.2f GiB)",
-            total_pending_fragment_bytes(base_path) / (1024**3),
+            total_pending_batch_bytes(base_path) / (1024**3),
         )
         flush_batch(base_path, store=store)
 
@@ -280,7 +280,7 @@ async def gather_reviews_for_one_app(
         ReviewsCrawler() as crawler,
     ):
         async for page in crawler.fetch_app_reviews(appid, until_timestamp):
-            handle_runtime_limits(start_time, max_minutes, appid, base_path)
+            handle_runtime_limits(start_time, max_minutes, appid)
 
             if not page:
                 continue
@@ -429,7 +429,7 @@ def clear_recent_entries_for_apps(
         return int(cast(CursorResult[Any], result).rowcount or 0)
 
 
-def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: int, base_path: str | Path):
+def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: int) -> None:
     if max_minutes is None:
         return
 

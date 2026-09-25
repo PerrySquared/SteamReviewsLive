@@ -264,15 +264,6 @@ class HfStore:
                 commit_message="update info.db",
             )
 
-    def publish_checkpoint(self, base_path: str | Path) -> None:
-        local = Path(base_path) / "checkpoints" / "checkpoint.json"
-
-        if local.is_file():
-            self.commit_paths(
-                [(local, CHECKPOINT_REPO_PATH)],
-                commit_message="update checkpoint",
-            )
-
     def auth_mode_hint(self) -> str:
         """Non-secret description of how auth will be resolved (for logs)."""
         if os.environ.get("HF_OIDC_RESOURCE"):
