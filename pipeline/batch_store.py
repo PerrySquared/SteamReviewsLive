@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import shutil
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -291,28 +290,3 @@ def reconcile_remote_workspace(
     shutil.rmtree(hub_dir, ignore_errors=True)
 
     return prefer
-
-
-def crawl_budget_allows_another_app(
-    start_time: datetime,
-    max_minutes: int | None,
-) -> bool:
-    """True if another app may be started under the optional wall-clock budget.
-
-    Open-batch writes happen continuously; there is no separate merge phase to
-    reserve time for. When max_minutes is set, stop starting apps once elapsed
-    reaches the limit (safe-exit freeze/publish still runs after the loop).
-    """
-    if max_minutes is None:
-        return True
-
-    elapsed = (datetime.now(UTC) - start_time).total_seconds() / 60.0
-    return elapsed < max_minutes
-
-
-def remaining_minutes(start_time: datetime, max_minutes: int | None) -> float | None:
-    if max_minutes is None:
-        return None
-
-    elapsed = (datetime.now(UTC) - start_time).total_seconds() / 60.0
-    return max_minutes - elapsed

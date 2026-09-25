@@ -25,7 +25,6 @@ from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
 from pipeline.batch_store import (
-    crawl_budget_allows_another_app,
     flush_batch,
     has_unpushed_local_merges,
     pending_exceeds_batch_limit,
@@ -129,16 +128,7 @@ async def iterate_over_apps(
     budget_hit = False
     for appid in appid_list:
         try:
-            # optional wall-clock budget: do not start another app past max_minutes
-            if not crawl_budget_allows_another_app(start_time, max_minutes):
-                logger.info(
-                    "crawl budget hit (max_minutes=%s); stopping before appid=%s",
-                    max_minutes,
-                    appid,
-                )
-                budget_hit = True
-                break
-
+            # wall-clock budget: refuse to start / continue this app past max_minutes
             handle_runtime_limits(start_time, max_minutes, appid, base_path)
             result = await gather_reviews_for_one_app(
                 appid,
@@ -444,7 +434,11 @@ def handle_runtime_limits(start_time: datetime, max_minutes: int | None, appid: 
         return
 
     time_elapsed = datetime.now(UTC) - start_time
-    if time_elapsed > timedelta(minutes=max_minutes):
-        logger.info("appid=%s scheduled restart; exiting", appid)
+    if time_elapsed >= timedelta(minutes=max_minutes):
+        logger.info(
+            "appid=%s crawl budget hit (max_minutes=%s); exiting",
+            appid,
+            max_minutes,
+        )
         # in-progress app rows dropped via Writer/aexit; trusted apps stay in open batch
         raise RunBudgetExceeded()

@@ -74,8 +74,8 @@ retry. Successful remote publish deletes those local frozen files.
         - The API is cursor-based; checkpoint only records completed appids,
           not a mid-app page cursor.
 
-7. Crawl budget (optional max_minutes): stop starting new apps when elapsed;
-   safe-exit freeze/publish still runs. No separate merge-time reserve.
+7. Crawl budget (optional max_minutes): handle_runtime_limits stops before/during
+   an app when elapsed; incomplete app rows are dropped; safe-exit freeze/publish runs.
 
 
 8. If the queue drains without a budget stop:
