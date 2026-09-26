@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Self
 
@@ -28,6 +29,90 @@ from sqlalchemy.orm import (
     relationship,
     sessionmaker,
 )
+
+# concrete Store date strings only (day+month+year). Year-only / quarters deferred.
+
+
+_MONTHS = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+def concrete_release_day(raw: str | None) -> date | None:
+    """Parse a full calendar day from Store/PICS date text, or None if vague/unknown.
+
+    Accepts e.g. ``1 Sep, 2007``, ``September 1, 2007``, ``2007-09-01``.
+    Rejects year-only, quarters, month-year, and ``Coming soon``.
+    """
+    if raw is None:
+        return None
+
+    s = " ".join(str(raw).strip().split())
+    if not s:
+        return None
+
+    low = s.lower().rstrip(".")
+
+    if low in {"coming soon", "tba", "tbd", "to be announced", "to be determined"}:
+        return None
+
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", low)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+
+    m = re.fullmatch(r"(\d{1,2})\s+([a-z]+)\s*,?\s*(\d{4})", low)
+    if m:
+        day, mon, year = int(m.group(1)), _MONTHS.get(m.group(2)), int(m.group(3))
+        if mon:
+            try:
+                return date(year, mon, day)
+            except ValueError:
+                return None
+
+    m = re.fullmatch(r"([a-z]+)\s+(\d{1,2})\s*,?\s*(\d{4})", low)
+    if m:
+        mon, day, year = _MONTHS.get(m.group(1)), int(m.group(2)), int(m.group(3))
+        if mon:
+            try:
+                return date(year, mon, day)
+            except ValueError:
+                return None
+
+    return None
+
+
+def concrete_release_date_is_due(raw: str | None, *, today: date | None = None) -> bool:
+    """True when ``raw`` is a concrete day on or before today."""
+    today = today or datetime.now(UTC).date()
+    day = concrete_release_day(raw)
+
+    return day is not None and day <= today
 
 
 class Model(DeclarativeBase):
@@ -231,6 +316,29 @@ class InfoDatabase:
             query = query.where(App.appid >= start_appid)
 
         return list(session.scalars(query.order_by(App.appid)))
+
+    def get_appids_due_for_pics_state_refresh(
+        self,
+        session: Session,
+        *,
+        today: date | None = None,
+        start_appid: int | None = None,
+    ) -> list[int]:
+        """Unreleased apps whose concrete release day is already due.
+
+        Used to re-probe PICS product info so ``release_state`` can flip when
+        Valve has marked the title released even if it did not appear in
+        ``get_changes_since``.
+        """
+        query = select(App).where((App.release_state.is_(None)) | (App.release_state != "released"))
+
+        if start_appid is not None:
+            query = query.where(App.appid >= start_appid)
+
+        apps = list(session.scalars(query.order_by(App.appid)))
+        today = today or datetime.now(UTC).date()
+
+        return [int(a.appid) for a in apps if concrete_release_date_is_due(a.release_date_raw, today=today)]
 
     def count_apps(self, session: Session, app_type: str | None = None) -> int:
         query = select(App)

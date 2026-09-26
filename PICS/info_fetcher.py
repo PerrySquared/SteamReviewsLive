@@ -270,8 +270,14 @@ class InfoFetcher:
 
                     self._log(f"incremental: {len(changed_ids)} changed apps since changenumber {meta.changenumber}")
 
-                    if changed_ids:
-                        upserted += self.probe_pics_and_store(session, database, client, changed_ids)
+                    due_ids = database.get_appids_due_for_pics_state_refresh(session)
+                    if due_ids:
+                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps past concrete release date")
+
+                    # union: changelist + due unreleased (stable order, de-duped)
+                    probe_ids = list(dict.fromkeys([*changed_ids, *due_ids]))
+                    if probe_ids:
+                        upserted += self.probe_pics_and_store(session, database, client, probe_ids)
                     meta.changenumber = changes.current_change_number
 
                     session.commit()
@@ -285,6 +291,12 @@ class InfoFetcher:
                     meta.changenumber = baseline
                     session.commit()
                     self._log(f"baseline changenumber set to {baseline}")
+
+                    due_ids = database.get_appids_due_for_pics_state_refresh(session)
+                    if due_ids:
+                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps past concrete release date")
+                        upserted += self.probe_pics_and_store(session, database, client, due_ids)
+                        session.commit()
 
                 if scan_to is not None and str(scan_to) not in ("0", ""):
                     auto = str(scan_to).lower() == "auto"
