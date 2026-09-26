@@ -157,6 +157,7 @@ async def iterate_over_apps(
         try:
             # wall-clock budget: refuse to start / continue this app past max_minutes
             handle_runtime_limits(start_time, max_minutes, appid)
+
             result = await gather_reviews_for_one_app(
                 appid,
                 base_path,
