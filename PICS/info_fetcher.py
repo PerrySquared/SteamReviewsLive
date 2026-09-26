@@ -217,7 +217,7 @@ class InfoFetcher:
             self._log("release dates: nothing to update")
             return 0
 
-        changed = 0
+        release_dates_updated = 0
         timeout = aiohttp.ClientTimeout(total=self.STORE_TIMEOUT)
         headers = {"User-Agent": "SteamReviewsLive/0.3"}
 
@@ -226,14 +226,14 @@ class InfoFetcher:
                 for index, appid in enumerate(appids, start=1):
                     coming_soon, date_raw = await self.fetch_store_release_date(http, appid)
                     if database.update_release_data(session, appid, coming_soon, date_raw):
-                        changed += 1
+                        release_dates_updated += 1
 
                     self._log(
                         f"  Store: {index}/{len(appids)} appid={appid} release={date_raw!r} coming_soon={coming_soon}"
                     )
                     await asyncio.sleep(self.STORE_DELAY + random.uniform(0.0, self.STORE_JITTER))
 
-        return changed
+        return release_dates_updated
 
     def update(
         self,
@@ -326,16 +326,18 @@ class InfoFetcher:
             client.logout()
 
         try:
-            release_updated = asyncio.run(self.update_release_dates(appids_to_update, database))
+            release_dates_updated = asyncio.run(self.update_release_dates(appids_to_update, database))
+
             if vacuum_after:
                 database.vacuum()
+
             return {
                 "changenumber": changenumber,
                 "scanned_to": scanned_to,
                 "games": games,
                 "dlcs": dlcs,
                 "upserted": upserted,
-                "release_updated": release_updated,
+                "release_dates_updated": release_dates_updated,
             }
 
         finally:
@@ -436,7 +438,7 @@ def main(
         f"done — games={result['games']} "
         f"dlcs={result['dlcs']} "
         f"upserted={result['upserted']} "
-        f"release_updated={result['release_updated']} "
+        f"release_dates_updated={result['release_dates_updated']} "
         f"changenumber={result['changenumber']} "
         f"scanned_to={result['scanned_to']}"
     )

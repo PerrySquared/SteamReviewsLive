@@ -144,6 +144,7 @@ class InfoDatabase:
             row = Meta(id=1, changenumber=0, scanned_to=0)
             session.add(row)
             session.commit()
+
         return row
 
     def upsert_apps(
@@ -184,6 +185,7 @@ class InfoDatabase:
                 count += 1
 
         session.commit()
+
         return count
 
     def update_release_data(
@@ -204,7 +206,9 @@ class InfoDatabase:
             app.release_date_raw = release_date_raw
             app.release_coming_soon = release_coming_soon
             app.updated_at = now or datetime.now(UTC)
+
             session.commit()
+
         return changed
 
     def get_apps_needing_release_update(
@@ -232,6 +236,7 @@ class InfoDatabase:
         query = select(App)
         if app_type:
             query = query.where(App.type == app_type)
+
         return len(session.scalars(query).all())
 
     def vacuum(self) -> None:
