@@ -310,13 +310,15 @@ class InfoFetcher:
 
                 games = database.count_apps(session, "game")
                 dlcs = database.count_apps(session, "dlc")
-                release_apps = database.get_apps_needing_release_update(
+                apps_to_update = database.get_apps_needing_release_update(
                     session,
                     scope=release_scope,
                     start_appid=release_from,
                 )
-                release_appids = [int(app.appid) for app in release_apps]
-                self._log(f"release-date phase: {len(release_appids)} apps need Store API data (scope={release_scope})")
+                appids_to_update = [int(app.appid) for app in apps_to_update]
+                self._log(
+                    f"release-date phase: {len(appids_to_update)} apps need Store API data (scope={release_scope})"
+                )
                 changenumber = meta.changenumber
                 scanned_to = meta.scanned_to
 
@@ -324,7 +326,7 @@ class InfoFetcher:
             client.logout()
 
         try:
-            release_updated = asyncio.run(self.update_release_dates(release_appids, database))
+            release_updated = asyncio.run(self.update_release_dates(appids_to_update, database))
             if vacuum_after:
                 database.vacuum()
             return {

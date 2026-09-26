@@ -225,6 +225,7 @@ class InfoDatabase:
 
         if start_appid is not None:
             query = query.where(App.appid >= start_appid)
+
         return list(session.scalars(query.order_by(App.appid)))
 
     def count_apps(self, session: Session, app_type: str | None = None) -> int:
