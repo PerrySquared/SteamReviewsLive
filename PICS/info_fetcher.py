@@ -22,6 +22,7 @@ from steam.client import SteamClient
 from steam.enums import EResult
 
 from db.info_models import InfoDatabase
+from PICS.release_schedule import should_refresh_release
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,29 @@ class InfoFetcher:
 
         except (TypeError, ValueError, OverflowError):
             return None
+
+    def appids_due_for_release_state_refresh(self, session, database: InfoDatabase) -> list[int]:
+        """Unreleased apps whose release_schedule says to re-probe PICS today."""
+        from datetime import UTC, datetime
+
+        today = datetime.now(UTC).date()
+        out: list[int] = []
+        for app in database.get_unreleased_apps(session):
+            last = None
+            if app.updated_at is not None:
+                ts = app.updated_at
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=UTC)
+                last = ts.astimezone(UTC).date()
+            if should_refresh_release(
+                app.release_date_raw,
+                release_state=app.release_state,
+                today=today,
+                last_checked=last,
+            ):
+                out.append(int(app.appid))
+
+        return out
 
     def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
         self._log(f"  PICS request: {len(ids)} AppIDs")
@@ -270,9 +294,9 @@ class InfoFetcher:
 
                     self._log(f"incremental: {len(changed_ids)} changed apps since changenumber {meta.changenumber}")
 
-                    due_ids = database.get_appids_due_for_pics_state_refresh(session)
+                    due_ids = self.appids_due_for_release_state_refresh(session, database)
                     if due_ids:
-                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps past concrete release date")
+                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps due on release schedule")
 
                     # union: changelist + due unreleased (stable order, de-duped)
                     probe_ids = list(dict.fromkeys([*changed_ids, *due_ids]))
@@ -292,9 +316,9 @@ class InfoFetcher:
                     session.commit()
                     self._log(f"baseline changenumber set to {baseline}")
 
-                    due_ids = database.get_appids_due_for_pics_state_refresh(session)
+                    due_ids = self.appids_due_for_release_state_refresh(session, database)
                     if due_ids:
-                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps past concrete release date")
+                        self._log(f"pics state refresh: {len(due_ids)} unreleased apps due on release schedule")
                         upserted += self.probe_pics_and_store(session, database, client, due_ids)
                         session.commit()
 
