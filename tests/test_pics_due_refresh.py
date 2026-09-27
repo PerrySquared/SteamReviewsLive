@@ -40,7 +40,7 @@ def test_due_list(tmp: Path) -> None:
     info.parent.mkdir(parents=True)
     eng = create_engine(f"sqlite:///{info}")
     InfoModel.metadata.create_all(eng)
-    today = date(2026, 9, 26)
+    # today = date(2026, 9, 26)
     old = datetime(2020, 1, 1, tzinfo=UTC)
 
     with Session(eng) as s:

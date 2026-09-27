@@ -24,7 +24,7 @@ class ReviewsCrawler:
     BASE_DELAY: ClassVar[float] = 10.0
     MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
-    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.3"
+    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
         "json": 1,
         "filter": "recent",  # recent | updated | all

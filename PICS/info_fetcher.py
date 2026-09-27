@@ -38,6 +38,7 @@ class InfoFetcher:
     STORE_JITTER: ClassVar[float] = 0.2
     STORE_TIMEOUT: ClassVar[int] = 20
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
+    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
 
     def __init__(self, base_path: str | Path) -> None:
         self.db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
@@ -243,7 +244,7 @@ class InfoFetcher:
 
         release_dates_updated = 0
         timeout = aiohttp.ClientTimeout(total=self.STORE_TIMEOUT)
-        headers = {"User-Agent": "SteamReviewsLive/0.3"}
+        headers = {"User-Agent": self.USER_AGENT}
 
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
             with database.session() as session:
