@@ -3,7 +3,7 @@
 Release gate (see ``_released_eligibility``):
 
 * normal: ``release_state == "released"``
-* **old apps compatibility:** ``release_state IS NULL`` and not ``coming_soon`` —
+* **unknown state:** ``release_state IS NULL`` and not ``coming_soon`` —
   older PICS product info often omits ``releasestate`` even when the title has
   long since shipped (and may already have dates/reviews). Without this, those
   appids never enter the crawl queue.
@@ -42,9 +42,10 @@ def parse_min_priority(value: MinPriority) -> tuple[str, float | None]:
 def _released_eligibility():
     """SQL clause: crawlable from a release-status perspective.
 
-    Old apps compatibility: NULL release_state is treated as released unless
+    Unknown state: NULL release_state is treated as released unless
     Store marked coming_soon=True.
     """
+    # unknown release_state
     old_apps_null_state = and_(
         App.release_state.is_(None),
         or_(

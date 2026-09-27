@@ -232,16 +232,9 @@ class InfoDatabase:
 
         return list(session.scalars(query.order_by(App.appid)))
 
-    def get_unreleased_apps(
-        self,
-        session: Session,
-        *,
-        start_appid: int | None = None,
-    ) -> list[App]:
+    def get_unreleased_apps(self, session: Session) -> list[App]:
         """Apps not marked released (for PICS release-schedule filtering)."""
         query = select(App).where((App.release_state.is_(None)) | (App.release_state != "released"))
-        if start_appid is not None:
-            query = query.where(App.appid >= start_appid)
 
         return list(session.scalars(query.order_by(App.appid)))
 

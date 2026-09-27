@@ -15,7 +15,6 @@ Hub layout (dataset repo):
     info/steam_apps_info.db
     checkpoints/checkpoint.json
     merged/<YYYYMMDDTHHMMSSZ>.db   # batch merges (batch mode)
-    apps/<appid>/<YYYYMMDDTHHMMSSZ>.db  # legacy per-app (optional)
 
 Batch mode publishes with a single ``create_commit`` (optional merged db +
 checkpoint + info.db) so the Hub either accepts the whole bundle or none of
@@ -250,7 +249,7 @@ class HfStore:
             names = ",".join(p.name for p in merge_paths)
             msg = f"batch merge={names} + checkpoint + info.db"
         else:
-            msg = "checkpoint + info.db (no pending fragments)"
+            msg = "checkpoint + info.db (no pending merge)"
 
         self.commit_paths(files, commit_message=msg)
 

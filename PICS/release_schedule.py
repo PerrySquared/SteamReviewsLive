@@ -297,22 +297,3 @@ def should_refresh_release(
         return True
 
     return _not_yet_this_period(last_checked, _year_start(today))
-
-
-# --- backward-compatible helpers used by older call sites / tests ---
-
-
-def concrete_release_day(raw: str | None) -> date | None:
-    proj = classify_release_string(raw)
-    if proj.precision == ReleasePrecision.DAY:
-        return proj.concrete_day
-
-    return None
-
-
-def concrete_release_date_is_due(raw: str | None, *, today: date | None = None) -> bool:
-    """True when precision is DAY and that day is on or before today."""
-    today = today or datetime.now(UTC).date()
-    day = concrete_release_day(raw)
-
-    return day is not None and day <= today
