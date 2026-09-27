@@ -9,7 +9,6 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
-    UniqueConstraint,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -156,25 +155,18 @@ class Hardware(Model):
 
 
 class Reaction(Model):
+    """One reaction type in a review (composite PK)."""
+
     __tablename__ = "reactions"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     recommendationid: Mapped[str] = mapped_column(
         String(32),
         ForeignKey("reviews.recommendationid"),
-        index=True,
+        primary_key=True,
     )
-    reaction_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reaction_type: Mapped[int] = mapped_column(Integer, primary_key=True)
     count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     review: Mapped[Review] = relationship(
         back_populates="reactions",
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "recommendationid",
-            "reaction_type",
-            name="uq_reactions_recommendationid_reaction_type",
-        ),
     )
