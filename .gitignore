@@ -17,7 +17,7 @@ wheels/
 *.log
 
 # tests
-tests/
+
 
 # checkpoints
 checkpoints/
