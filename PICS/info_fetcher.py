@@ -21,7 +21,7 @@ import aiohttp
 from steam.client import SteamClient
 from steam.enums import EResult
 
-from db.info_models import InfoDatabase
+from db.info_models import App, InfoDatabase
 from PICS.release_schedule import should_refresh_release, should_verify_release_state
 
 logger = logging.getLogger(__name__)
@@ -111,29 +111,31 @@ class InfoFetcher:
 
         return ts.astimezone(UTC).date()
 
-    def appids_for_store_release_fetch(
+    def get_appids_for_store_release_fetch(
         self,
         session,
         database: InfoDatabase,
         *,
-        touched_ids: set[int],
+        pics_new_or_state_changed: set[int],
         release_from: int | None = None,
     ) -> list[int]:
-        """Store appdetails targets: PICS-touched this run + schedule-due unreleased.
+        """Store appdetails targets: PICS new/state-changed + schedule-due unreleased.
 
-        * ``touched_ids`` — appids probed via PICS earlier in this update (new/changed);
-          still-unreleased ones always get a Store date pass on the same run.
-        * everyone else — only if ``should_refresh_release`` says the ladder is due.
+        ``pics_new_or_state_changed`` — appids that are new in info.db or whose release_state changed this PICS pass.
+        Name-only updates are excluded. Missing dates on unchanged rows still
+        reach Store when the release schedule says they are due.
         """
         today = datetime.now(UTC).date()
-        out: list[int] = []
+        filtered_appids: list[int] = []
+
         for app in database.get_unreleased_apps(session):
             appid = int(app.appid)
+
             if release_from is not None and appid < release_from:
                 continue
 
-            if appid in touched_ids:
-                out.append(appid)
+            if appid in pics_new_or_state_changed:
+                filtered_appids.append(appid)
                 continue
 
             if should_refresh_release(
@@ -142,18 +144,32 @@ class InfoFetcher:
                 today=today,
                 last_checked=self._last_checked_date(app),
             ):
-                out.append(appid)
+                filtered_appids.append(appid)
 
-        return out
+        return filtered_appids
 
-    def appids_for_pics_state_verify(self, session, database: InfoDatabase) -> list[int]:
+    @staticmethod
+    def filter_pics_new_or_release_state_changed(session, entries: list[dict]) -> set[int]:
+        """Return appids that are new or have a changed ``release_state`` vs info.db."""
+        filtered_appids: set[int] = set()
+
+        for entry in entries:
+            appid = int(entry["appid"])
+            existing = session.get(App, appid)
+            if existing is None or existing.release_state != entry.get("release_state"):
+                filtered_appids.add(appid)
+
+        return filtered_appids
+
+    def get_unreleased_appids_past_release_date(self, session, database: InfoDatabase) -> list[int]:
         """Unreleased apps whose stored date/coming_soon says they should be out.
 
         Used for a same-run batched PICS product-info probe after Store updates
         so ``release_state`` can flip without waiting for the next job.
         """
         today = datetime.now(UTC).date()
-        out: list[int] = []
+        filtered_appids: list[int] = []
+
         for app in database.get_unreleased_apps(session):
             if should_verify_release_state(
                 app.release_date_raw,
@@ -161,9 +177,9 @@ class InfoFetcher:
                 coming_soon=app.release_coming_soon,
                 today=today,
             ):
-                out.append(int(app.appid))
+                filtered_appids.append(int(app.appid))
 
-        return out
+        return filtered_appids
 
     def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
         self._log(f"  PICS request: {len(ids)} AppIDs")
@@ -194,24 +210,28 @@ class InfoFetcher:
 
         return found
 
-    def probe_pics_and_store(
+    def probe_pics_and_upsert(
         self,
         session,
         database: InfoDatabase,
         client: SteamClient,
         ids: list[int],
-    ) -> int:
+    ) -> tuple[int, set[int]]:
+        """Upsert PICS rows; return (upsert_count, appids needing Store from this PICS pass)."""
         total = 0
+        pics_new_or_state_changed: set[int] = set()
 
         for i in range(0, len(ids), self.BATCH):
             chunk = ids[i : i + self.BATCH]
             entries = self.probe_pics(client, chunk)
+            pics_new_or_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
             total += database.upsert_apps(session, entries)
             done = min(i + self.BATCH, len(ids))
+
             self._log(f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated")
             time.sleep(self.BATCH_PAUSE)
 
-        return total
+        return total, pics_new_or_state_changed
 
     async def fetch_store_release_date(
         self,
@@ -319,8 +339,7 @@ class InfoFetcher:
             raise RuntimeError("anonymous Steam login failed after retries")
 
         upserted = 0
-        touched_ids: set[int] = set()
-
+        pics_new_or_state_changed: set[int] = set()
         try:
             with database.session() as session:
                 meta = database.get_meta(session)
@@ -340,11 +359,12 @@ class InfoFetcher:
 
                     self._log(f"incremental: {len(changed_ids)} changed apps since changenumber {meta.changenumber}")
 
-                    # changelist only - schedule-due Store + PICS verify is run after
+                    # changelist only - schedule-due Store + PICS verify run after
                     probe_ids = list(dict.fromkeys(changed_ids))
-                    touched_ids.update(probe_ids)
                     if probe_ids:
-                        upserted += self.probe_pics_and_store(session, database, client, probe_ids)
+                        n, from_pics_filtered = self.probe_pics_and_upsert(session, database, client, probe_ids)
+                        upserted += n
+                        pics_new_or_state_changed |= from_pics_filtered
 
                     meta.changenumber = changes.current_change_number
 
@@ -371,11 +391,12 @@ class InfoFetcher:
 
                     for chunk_start in range(start, ceiling + 1, self.CHECKPOINT):
                         chunk_end = min(chunk_start + self.CHECKPOINT - 1, ceiling)
-                        ids = list(range(chunk_start, chunk_end + 1))
-                        count = self.probe_pics_and_store(session, database, client, ids)
-                        upserted += count
 
-                        touched_ids.update(ids)
+                        ids = list(range(chunk_start, chunk_end + 1))
+
+                        count, from_pics_filtered = self.probe_pics_and_upsert(session, database, client, ids)
+                        upserted += count
+                        pics_new_or_state_changed |= from_pics_filtered
 
                         meta.scanned_to = max(meta.scanned_to, chunk_end)
 
@@ -400,16 +421,16 @@ class InfoFetcher:
                     appids_to_update = [int(a.appid) for a in apps_to_update]
                 else:
                     # default "unreleased": schedule ladder + same-run PICS touches
-                    appids_to_update = self.appids_for_store_release_fetch(
+                    appids_to_update = self.get_appids_for_store_release_fetch(
                         session,
                         database,
-                        touched_ids=touched_ids,
+                        pics_new_or_state_changed=pics_new_or_state_changed,
                         release_from=release_from,
                     )
 
                 self._log(
                     f"release-date phase: {len(appids_to_update)} apps need Store API data "
-                    f"(scope={release_scope}, pics_touched={len(touched_ids)})"
+                    f"(scope={release_scope}, pics_new_or_state_changed={len(pics_new_or_state_changed)})"
                 )
 
                 changenumber = meta.changenumber
@@ -420,11 +441,12 @@ class InfoFetcher:
 
             verify_ids: list[int] = []
             with database.session() as session:
-                verify_ids = self.appids_for_pics_state_verify(session, database)
+                verify_ids = self.get_unreleased_appids_past_release_date(session, database)
                 if verify_ids:
                     self._log(f"pics state verify: {len(verify_ids)} unreleased apps with due date / not coming soon")
 
-                    upserted += self.probe_pics_and_store(session, database, client, verify_ids)
+                    n, _ = self.probe_pics_and_upsert(session, database, client, verify_ids)
+                    upserted += n
 
                     session.commit()
 

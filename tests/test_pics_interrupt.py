@@ -117,10 +117,11 @@ def test_interrupt_mid_id_scan_keeps_scanned_to(tmp: Path) -> None:
                 session,
                 [{"appid": ids[0], "name": "G", "type": "game", "release_state": None}],
             )
-            return 1
+            return 1, {ids[0]}
+
         raise RuntimeError("simulated kill mid-PICS scan")
 
-    fetcher.probe_pics_and_store = probe  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
     fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
 
     # CHECKPOINT is 100_000 — use small ceiling via monkeypatch
@@ -165,12 +166,12 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
                 }
             ],
         )
-        return 1
+        return 1, {501}
 
     async def store_boom(appids, database):
         raise RuntimeError("simulated kill between PICS and Store")
 
-    fetcher.probe_pics_and_store = probe  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
     fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
     fetcher.update_release_dates = store_boom  # type: ignore[method-assign]
 
@@ -257,12 +258,12 @@ def test_interrupt_mid_store_keeps_earlier_dates(tmp: Path) -> None:
         return len(seen)
 
     fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
-    fetcher.probe_pics_and_store = lambda *a, **k: 0  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = lambda *a, **k: (0, set())  # type: ignore[method-assign]
     fetcher.update_release_dates = store_partial  # type: ignore[method-assign]
-    fetcher.appids_for_store_release_fetch = (  # type: ignore[method-assign]
-        lambda session, database, touched_ids, release_from=None: [1, 2, 3]
+    fetcher.get_appids_for_store_release_fetch = (  # type: ignore[method-assign]
+        lambda session, database, pics_new_or_state_changed, release_from=None: [1, 2, 3]
     )
-    fetcher.appids_for_pics_state_verify = lambda session, database: []  # type: ignore[method-assign]
+    fetcher.get_unreleased_appids_past_release_date = lambda session, database: []  # type: ignore[method-assign]
 
     try:
         fetcher.update()
@@ -322,10 +323,10 @@ def test_interrupt_mid_pics_verify_keeps_store_dates(tmp: Path) -> None:
         return len(appids)
 
     fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
-    fetcher.probe_pics_and_store = probe  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
     fetcher.update_release_dates = store_ok  # type: ignore[method-assign]
-    fetcher.appids_for_store_release_fetch = (  # type: ignore[method-assign]
-        lambda session, database, touched_ids, release_from=None: [7]
+    fetcher.get_appids_for_store_release_fetch = (  # type: ignore[method-assign]
+        lambda session, database, pics_new_or_state_changed, release_from=None: [7]
     )
     # real verify list would include 7; keep real method
 
@@ -362,16 +363,16 @@ def test_resume_after_mid_scan_continues_from_scanned_to(tmp: Path) -> None:
 
     def probe(session, database, client, ids):
         seen_first_ids.append(list(ids))
-        return 0
+        return 0, set()
 
-    fetcher.probe_pics_and_store = probe  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
     fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
 
     async def no_store(appids, database):
         return 0
 
     fetcher.update_release_dates = no_store  # type: ignore[method-assign]
-    fetcher.appids_for_pics_state_verify = lambda session, database: []  # type: ignore[method-assign]
+    fetcher.get_unreleased_appids_past_release_date = lambda session, database: []  # type: ignore[method-assign]
 
     InfoFetcher.CHECKPOINT = 10
     try:

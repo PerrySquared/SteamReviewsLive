@@ -87,7 +87,7 @@ def test_store_and_verify_lists(tmp: Path) -> None:
                 ),
                 App(
                     appid=5,
-                    name="touched-new",
+                    name="pics-new-or-state-changed",
                     type="game",
                     release_state="prerelease",
                     release_date_raw=None,
@@ -102,8 +102,10 @@ def test_store_and_verify_lists(tmp: Path) -> None:
     fetcher = InfoFetcher(tmp)
 
     with InfoDatabase(info) as db, db.session() as session:
-        store_ids = set(fetcher.appids_for_store_release_fetch(session, db, touched_ids={5}, release_from=None))
-        verify_ids = set(fetcher.appids_for_pics_state_verify(session, db))
+        store_ids = set(
+            fetcher.get_appids_for_store_release_fetch(session, db, pics_new_or_state_changed={5}, release_from=None)
+        )
+        verify_ids = set(fetcher.get_unreleased_appids_past_release_date(session, db))
 
     # 1 due by schedule (yearly after past day); 4 coming soon quarterly; 5 touched this run
     assert 1 in store_ids
@@ -114,3 +116,49 @@ def test_store_and_verify_lists(tmp: Path) -> None:
     assert 1 in verify_ids
     assert 2 not in verify_ids
     assert 3 not in verify_ids
+
+
+def test_filter_pics_new_or_release_state_changed(tmp: Path) -> None:
+    import sys
+
+    steam: Any = type(sys)("steam")
+    steam.__path__ = []
+    client: Any = type(sys)("steam.client")
+    enums: Any = type(sys)("steam.enums")
+    client.SteamClient = type("SteamClient", (), {})
+    enums.EResult = type("EResult", (), {"OK": 1})
+    sys.modules["steam"] = steam
+    sys.modules["steam.client"] = client
+    sys.modules["steam.enums"] = enums
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from db.info_models import App
+    from db.info_models import Model as InfoModel
+    from PICS.info_fetcher import InfoFetcher
+
+    info = tmp / "db" / "info" / "steam_apps_info.db"
+    info.parent.mkdir(parents=True)
+    eng = create_engine(f"sqlite:///{info}")
+    InfoModel.metadata.create_all(eng)
+    with Session(eng) as s:
+        s.add(App(appid=1, name="A", type="game", release_state="prerelease", release_date_raw="1 Jan, 2027"))
+        s.add(App(appid=2, name="B", type="game", release_state="prerelease", release_date_raw=None))
+        s.add(App(appid=3, name="C", type="game", release_state="prerelease", release_date_raw="Coming soon"))
+        s.commit()
+        need = InfoFetcher.filter_pics_new_or_release_state_changed(
+            s,
+            [
+                {"appid": 1, "name": "A", "type": "game", "release_state": "prerelease"},  # same state
+                {"appid": 1, "name": "A2", "type": "game", "release_state": "released"},  # state change
+                {"appid": 2, "name": "B", "type": "game", "release_state": "prerelease"},  # missing date, same state
+                {"appid": 3, "name": "C", "type": "game", "release_state": "prerelease"},  # same state
+                {"appid": 9, "name": "New", "type": "game", "release_state": None},  # new
+            ],
+        )
+    eng.dispose()
+    assert 1 in need  # state change
+    assert 2 not in need  # same state — schedule can pick up missing date later
+    assert 9 in need  # new
+    assert 3 not in need  # same state
