@@ -27,6 +27,7 @@ MODULES = [
     "tests.test_queue_released",
     "tests.test_release_date_due",
     "tests.test_pics_due_refresh",
+    "tests.test_pics_interrupt",
     "tests.test_release_schedule",
 ]
 

@@ -1,4 +1,4 @@
-"""Due list via InfoFetcher + release_schedule."""
+"""Store schedule candidates + PICS state-verify list."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from db.info_models import App, InfoDatabase
 from db.info_models import Model as InfoModel
-from PICS.release_schedule import ReleasePrecision, classify_release_string
+from PICS.release_schedule import ReleasePrecision, classify_release_string, should_verify_release_state
 
 
 def test_concrete_parse() -> None:
@@ -21,8 +21,15 @@ def test_concrete_parse() -> None:
     assert classify_release_string("2028").precision != ReleasePrecision.DAY
 
 
-def test_due_list(tmp: Path) -> None:
-    # mock steam so InfoFetcher imports without the real client package
+def test_should_verify_state() -> None:
+    today = date(2026, 9, 26)
+    assert should_verify_release_state("1 Jan, 2020", release_state="prerelease", coming_soon=True, today=today)
+    assert should_verify_release_state("Coming soon", release_state="prerelease", coming_soon=False, today=today)
+    assert not should_verify_release_state("1 Jan, 2030", release_state="prerelease", coming_soon=True, today=today)
+    assert not should_verify_release_state("1 Jan, 2020", release_state="released", coming_soon=False, today=today)
+
+
+def test_store_and_verify_lists(tmp: Path) -> None:
     steam: Any = type(sys)("steam")
     steam.__path__ = []
     client: Any = type(sys)("steam.client")
@@ -80,10 +87,10 @@ def test_due_list(tmp: Path) -> None:
                 ),
                 App(
                     appid=5,
-                    name="unparsed",
+                    name="touched-new",
                     type="game",
                     release_state="prerelease",
-                    release_date_raw="???lol",
+                    release_date_raw=None,
                     updated_at=old,
                 ),
             ]
@@ -95,10 +102,15 @@ def test_due_list(tmp: Path) -> None:
     fetcher = InfoFetcher(tmp)
 
     with InfoDatabase(info) as db, db.session() as session:
-        ids = set(fetcher.appids_due_for_release_state_refresh(session, db))
+        store_ids = set(fetcher.appids_for_store_release_fetch(session, db, touched_ids={5}, release_from=None))
+        verify_ids = set(fetcher.appids_for_pics_state_verify(session, db))
 
-    assert 1 in ids
-    assert 2 not in ids
-    assert 3 not in ids
-    assert 4 in ids
-    assert 5 in ids
+    # 1 due by schedule (yearly after past day); 4 coming soon quarterly; 5 touched this run
+    assert 1 in store_ids
+    assert 5 in store_ids
+    assert 2 not in store_ids  # future
+    assert 3 not in store_ids  # released / not in unreleased list
+    # verify: past concrete still unreleased
+    assert 1 in verify_ids
+    assert 2 not in verify_ids
+    assert 3 not in verify_ids

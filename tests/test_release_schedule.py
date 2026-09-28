@@ -8,6 +8,7 @@ from PICS.release_schedule import (
     ReleasePrecision,
     classify_release_string,
     should_refresh_release,
+    should_verify_release_state,
 )
 
 
@@ -98,3 +99,11 @@ def test_day_precision_fields() -> None:
     assert p.precision == ReleasePrecision.DAY
     assert p.concrete_day == date(2024, 3, 21)
     assert classify_release_string("2028").precision != ReleasePrecision.DAY
+
+
+def test_should_verify_release_state() -> None:
+    today = date(2026, 6, 15)
+    assert should_verify_release_state("1 Jan, 2020", release_state="prerelease", today=today)
+    assert should_verify_release_state(None, release_state="prerelease", coming_soon=False, today=today)
+    assert not should_verify_release_state("Coming soon", release_state="prerelease", coming_soon=True, today=today)
+    assert not should_verify_release_state("1 Jan, 2030", release_state="prerelease", today=today)

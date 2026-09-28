@@ -1,4 +1,4 @@
-"""When unreleased apps should get an extra PICS/Store release re-check.
+"""Schedule ladder for Store release-date fetches and PICS state verification.
 
 Precision ladder (aligned with weekly / monthly / quarterly / yearly cadences):
 
@@ -94,6 +94,7 @@ class ReleaseProjection:
 def _norm(raw: str | None) -> str | None:
     if raw is None:
         return None
+
     s = " ".join(str(raw).strip().split())
 
     return s or None
@@ -199,7 +200,9 @@ def _season_window(season: str, year: int) -> tuple[date, date]:
         # Dec year -> Feb year+1
         start = date(year, 12, 1)
         end = date(year + 1, 2, _month_last_day(year + 1, 2))
+
         return start, end
+
     start = date(year, lo, 1)
     end = date(year, hi, _month_last_day(year, hi))
 
@@ -235,6 +238,38 @@ def _year_start(d: date) -> date:
 
 def _not_yet_this_period(last_checked: date | None, period_start: date) -> bool:
     return last_checked is None or last_checked < period_start
+
+
+def should_verify_release_state(
+    raw: str | None,
+    *,
+    release_state: str | None,
+    coming_soon: bool | None = None,
+    today: date | None = None,
+) -> bool:
+    """Whether PICS should re-check ``release_state`` (cheap product-info probe).
+
+    True when the app is still not marked released and either:
+
+    * Store says ``coming_soon is False``, or
+    * the stored date string is a concrete day on/before today, or
+    * a month/quarter/season/year window has started (in or past window).
+
+    Open-ended TBA / unparsed strings do not force verification by themselves.
+    """
+    if release_state == "released":
+        return False
+
+    if coming_soon is False:
+        return True
+
+    today = today or datetime.now(UTC).date()
+
+    proj = classify_release_string(raw)
+    if proj.precision == ReleasePrecision.DAY and proj.concrete_day is not None:
+        return proj.concrete_day <= today
+
+    return proj.window_start is not None and today >= proj.window_start
 
 
 def should_refresh_release(
