@@ -24,7 +24,7 @@ class ReviewsCrawler:
     BASE_DELAY: ClassVar[float] = 10.0
     MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
-    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
+    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.3"
     QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
         "json": 1,
         "filter": "recent",  # recent | updated | all
@@ -389,12 +389,15 @@ class ReviewsCrawler:
             if result.status == 429:
                 retry_after = result.headers.get("Retry-After")
                 if retry_after and str(retry_after).isdigit():
-                    wait = int(retry_after)
+                    header_wait = float(retry_after)
                 else:
-                    wait = base_delay
+                    header_wait = base_delay
 
-                # even if retry-after time is lower than 5, add 5s just in case
-                return wait + 5 + random.uniform(0, 0.1)
+                # exponential backoff; never shorter than Retry-After / base
+                exp_wait = base_delay * (delay_mult ** min(attempt, self.MAX_ATTEMPTS))
+                wait = min(max(header_wait, exp_wait), max_delay)
+
+                return wait + random.uniform(0, 2)
 
             if 500 <= result.status < 600:
                 return min(
