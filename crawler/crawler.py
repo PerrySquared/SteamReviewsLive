@@ -380,7 +380,7 @@ class ReviewsCrawler:
             0 - do not retry
             float - time to sleep before retrying
         """
-        delay_mult = 1.8
+        delay_mult = 2
 
         if isinstance(result, aiohttp.ClientResponse):
             if result.status == 200:
