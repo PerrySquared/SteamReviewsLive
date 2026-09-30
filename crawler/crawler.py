@@ -20,7 +20,7 @@ class ReviewsCrawler:
 
     REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
     MAX_ATTEMPTS: ClassVar[int] = 15
-    DELAY_BETWEEN_PAGES: ClassVar[float] = 0.5
+    DELAY_BETWEEN_PAGES: ClassVar[float] = 0.7
     BASE_DELAY: ClassVar[float] = 10.0
     MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)

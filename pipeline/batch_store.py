@@ -39,7 +39,7 @@ from pipeline.queue import MinPriority
 
 logger = logging.getLogger(__name__)
 
-OPEN_BATCH_BYTES = int(os.environ.get("OPEN_BATCH_BYTES", str(5 * 1024**3)))
+OPEN_BATCH_BYTES = int(os.environ.get("OPEN_BATCH_BYTES", str(3 * 1024**3)))  # 3GB
 MERGED_DIR_NAME = "merged"
 
 
