@@ -29,6 +29,10 @@ _QUIET_LOGGERS = (
     "huggingface_hub",
     "filelock",
     "asyncio",
+    "aiosqlite",
+    "sqlalchemy",
+    "sqlalchemy.engine",
+    "sqlalchemy.pool",
 )
 
 # levels treated as "critical information" when trimming an unclean run log
