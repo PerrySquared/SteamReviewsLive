@@ -194,6 +194,26 @@ def delete_app_from_open_batch(base_path: str | Path, appid: int) -> None:
         eng.dispose()
 
 
+def strip_incomplete_apps_from_open_batch(
+    base_path: str | Path,
+    completed_appids: set[int] | list[int],
+) -> list[int]:
+    """Remove open-batch rows for apps not in completed_appids (e.g. after OOM).
+
+    Trusted apps are recorded on the checkpoint only after a successful finish;
+    anything still in the open batch without that mark is incomplete and must
+    not be frozen/published. Returns sorted appids that were stripped.
+    """
+    completed = {int(x) for x in completed_appids}
+    pending = appids_in_open_batch(base_path)
+    incomplete = sorted(pending - completed)
+
+    for appid in incomplete:
+        delete_app_from_open_batch(base_path, appid)
+
+    return incomplete
+
+
 def discard_open_batch(base_path: str | Path) -> None:
     """delete in-progress *.db.tmp only (not frozen *.db)"""
     for path in list_open_batch_paths(base_path):

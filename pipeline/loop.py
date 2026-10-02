@@ -21,6 +21,7 @@ from sqlalchemy.engine import CursorResult
 
 from crawler.crawler import ReviewsCrawler
 from db.info_models import InfoDatabase, RecentEntry, RunData
+from db.open_batch import strip_incomplete_apps_from_open_batch
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
@@ -119,6 +120,24 @@ async def iterate_over_apps(
             until_timestamp=until_timestamp_global,
             workspace=workspace,
         )
+        # drop incomplete apps from open .tmp before any freeze/publish (OOM/kill)
+        checkpoint = read_checkpoint(
+            base_path,
+            min_priority=min_priority,
+            until_timestamp=until_timestamp_global,
+            workspace=workspace,
+        )
+
+        stripped = strip_incomplete_apps_from_open_batch(
+            base_path,
+            set(checkpoint.get("completed_appids") or []),
+        )
+        if stripped:
+            logger.warning(
+                "open batch: stripped incomplete appids before freeze/publish: %s",
+                stripped,
+            )
+
         # local *.db left after a failed upload: retry before more crawling
         if has_unpushed_local_merges(base_path):
             logger.info("retrying publish of local finished merge(s) before crawl")
