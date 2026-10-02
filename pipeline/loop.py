@@ -2,7 +2,7 @@
 
 Remote (batch) mode writes into a single open merge file and publishes when:
 
-* open batch size exceeds 5 GiB, or
+* open batch size exceeds 3 GiB, or
 * the pipeline exits safely (drain or max_minutes budget).
 
 Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
@@ -21,7 +21,7 @@ from sqlalchemy.engine import CursorResult
 
 from crawler.crawler import ReviewsCrawler
 from db.info_models import InfoDatabase, RecentEntry, RunData
-from db.open_batch import strip_incomplete_apps_from_open_batch
+from db.open_batch import delete_app_from_open_batch, record_app_in_open_batch, strip_incomplete_apps_from_open_batch
 from db.priority_calculator import PriorityCalculator
 from db.writer import Writer
 from pipeline import BASE_PATH
@@ -120,14 +120,17 @@ async def iterate_over_apps(
             until_timestamp=until_timestamp_global,
             workspace=workspace,
         )
-        # drop incomplete apps from open .tmp before any freeze/publish (OOM/kill)
-        checkpoint = read_checkpoint(
-            base_path,
-            min_priority=min_priority,
-            until_timestamp=until_timestamp_global,
-            workspace=workspace,
-        )
 
+    # one load after reconcile (remote) or at once (local)
+    checkpoint = read_checkpoint(
+        base_path,
+        min_priority=min_priority,
+        until_timestamp=until_timestamp_global,
+        workspace=workspace,
+    )
+
+    if workspace == "remote":
+        # drop incomplete apps from open .tmp before any freeze/publish (OOM/kill)
         stripped = strip_incomplete_apps_from_open_batch(
             base_path,
             set(checkpoint.get("completed_appids") or []),
@@ -150,12 +153,6 @@ async def iterate_over_apps(
         )
         logger.warning("cleared %s recent_entries", cleared)
 
-    checkpoint = read_checkpoint(
-        base_path,
-        min_priority=min_priority,
-        until_timestamp=until_timestamp_global,
-        workspace=workspace,
-    )
     if clear_run:
         checkpoint["completed_appids"] = []
         checkpoint["last_completed_appid"] = None
@@ -209,6 +206,12 @@ async def iterate_over_apps(
             if result.wrote_batch_data and result.recent_reviews:
                 write_recent_entries(base_path, appid, result.recent_reviews)
 
+            # zero-review trusted finish: mark open batch before checkpoint so a
+            # crash cannot leave completed_appids without a batch marker (reconcile
+            # would prefer Hub). if we die after marker only, strip_incomplete removes it.
+            if result.trusted and not result.wrote_batch_data:
+                record_app_in_open_batch(base_path, appid)
+
             write_checkpoint(
                 appid,
                 base_path,
@@ -216,13 +219,6 @@ async def iterate_over_apps(
                 until_timestamp=until_timestamp_global,
                 workspace=workspace,
             )
-
-            # zero-review trusted finish: still mark app in open batch so
-            # reconcile does not treat completed+no-reviews as inconsistent
-            if result.trusted and not result.wrote_batch_data:
-                from db.open_batch import record_app_in_open_batch
-
-                record_app_in_open_batch(base_path, appid)
 
             if result.wrote_batch_data:
                 pending_giB = total_pending_batch_bytes(base_path) / (1024**3)
@@ -310,7 +306,6 @@ async def gather_reviews_for_one_app(
     max_minutes: int | None,
 ) -> GatherResult:
     """Crawl reviews into the shared open merge batch."""
-    from db.open_batch import delete_app_from_open_batch
 
     recent_reviews: list[dict] = []
     until_timestamp = (
