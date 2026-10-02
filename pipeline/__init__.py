@@ -63,7 +63,7 @@ retry. Successful remote publish deletes those local frozen files.
             - zero-review trusted finish: record a games row so reconcile
               treats the app as covered
        Untrusted finish: delete this app's rows from the open batch
-    f. If open batch size >= limit (default 5 GiB), freeze ``*.db.tmp`` → ``*.db``
+    f. If open batch size >= limit (default 3 GiB), freeze ``*.db.tmp`` → ``*.db``
        and (remote) publish; may stop the slice when remaining budget is low
 
     Notes on cutoffs:
