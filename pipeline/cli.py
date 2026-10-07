@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 from pipeline import BASE_PATH
-from pipeline.loop import iterate_over_apps
+from pipeline.loop import iterate_over_apps, run_with_maintenance_pauses
 from pipeline.queue import MinPriority, parse_min_priority
 from pipeline.steam_maintenance import MaintenanceWindow, default_window
 from runlog.config import finalize_logging, setup_logging
@@ -144,6 +144,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--auto-continue-after-maintenance",
+        dest="auto_continue_after_maintenance",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "After a maintenance-aligned budget stop, sleep until blackout end "
+            "+ margin and continue from checkpoint in the same process. "
+            "Off by default (GHA should exit). Use on long-lived VPS runs."
+        ),
+    )
+    parser.add_argument(
         "--steam-maintenance-weekday",
         type=int,
         default=None,
@@ -174,24 +185,31 @@ def main(argv: list[str] | None = None) -> int:
     status = "error"
     clean = False
     try:
-        status = asyncio.run(
-            iterate_over_apps(
-                base_path=args.base_path,
-                min_priority=args.min_priority,
-                until_timestamp_global=args.until_timestamp,
-                workspace=args.workspace,
-                continue_from_checkpoint=args.continue_from_checkpoint,
-                clear_run=args.clear_run,
-                clear_recent_entries=args.clear_recent_entries,
-                set_appid_list=args.appids,
-                max_minutes=args.max_minutes,
-                hf_repo=args.hf_repo,
-                align_to_steam_maintenance=args.align_to_steam_maintenance,
-                steam_maintenance_window=_maintenance_window_from_args(args),
-                steam_maint_margin_minutes=args.steam_maintenance_margin_minutes,
-                pics_reserve_minutes=args.pics_reserve_minutes,
+        run_kwargs = {
+            "base_path": args.base_path,
+            "min_priority": args.min_priority,
+            "until_timestamp_global": args.until_timestamp,
+            "workspace": args.workspace,
+            "continue_from_checkpoint": args.continue_from_checkpoint,
+            "clear_run": args.clear_run,
+            "clear_recent_entries": args.clear_recent_entries,
+            "set_appid_list": args.appids,
+            "max_minutes": args.max_minutes,
+            "hf_repo": args.hf_repo,
+            "align_to_steam_maintenance": args.align_to_steam_maintenance,
+            "steam_maintenance_window": _maintenance_window_from_args(args),
+            "steam_maint_margin_minutes": args.steam_maintenance_margin_minutes,
+            "pics_reserve_minutes": args.pics_reserve_minutes,
+        }
+        if args.auto_continue_after_maintenance:
+            status = asyncio.run(
+                run_with_maintenance_pauses(
+                    **run_kwargs,
+                    auto_continue_after_maintenance=True,
+                )
             )
-        )
+        else:
+            status = asyncio.run(iterate_over_apps(**run_kwargs))
         # clean = queue fully drained with no budget stop or hard error
         clean = status == "drained"
     except (KeyboardInterrupt, SystemExit):

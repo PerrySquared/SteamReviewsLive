@@ -150,3 +150,41 @@ def effective_max_minutes(
     if max_minutes is None:
         return usable_int
     return max(0, min(int(max_minutes), usable_int))
+
+
+def blackout_end(
+    now: datetime | None = None,
+    window: MaintenanceWindow | None = None,
+) -> datetime:
+    """UTC end of the blackout that ``now`` should wait out.
+
+    * Before the next window: end of that upcoming window.
+    * Inside a window: end of the current window.
+    * After this week's window: end of next week's window.
+    """
+    window = window or default_window()
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    start = _last_window_start(now, window)
+    end = start + timedelta(hours=window.duration_hours)
+
+    if now < start:
+        return end
+    if start <= now < end:
+        return end
+    next_start = start + timedelta(days=7)
+
+    return next_start + timedelta(hours=window.duration_hours)
+
+
+def seconds_until_after_blackout(
+    now: datetime | None = None,
+    window: MaintenanceWindow | None = None,
+    *,
+    margin_minutes: float = DEFAULT_MARGIN_MINUTES,
+) -> float:
+    """Seconds to sleep so we resume after blackout end + margin."""
+    window = window or default_window()
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    target = blackout_end(now, window) + timedelta(minutes=max(0.0, margin_minutes))
+
+    return max(0.0, (target - now).total_seconds())

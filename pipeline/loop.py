@@ -2,7 +2,7 @@
 
 Remote (batch) mode writes into a single open merge file and publishes when:
 
-* open batch size exceeds 3 GiB, or
+* open batch size exceeds 5 GiB, or
 * the pipeline exits safely (drain or max_minutes budget).
 
 Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
@@ -10,6 +10,7 @@ Each Hub publish is atomic: info.db + checkpoint.json [+ merged/*.db].
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,6 +40,7 @@ from pipeline.steam_maintenance import (
     MaintenanceWindow,
     default_window,
     effective_max_minutes,
+    seconds_until_after_blackout,
 )
 
 logger = logging.getLogger(__name__)
@@ -269,6 +271,88 @@ async def iterate_over_apps(
     return "runtime_budget_exceeded" if budget_hit else "drained"
 
 
+async def run_with_maintenance_pauses(
+    *,
+    base_path: str | Path = BASE_PATH,
+    min_priority: MinPriority = 0,
+    until_timestamp_global: int | None = None,
+    workspace: Literal["local", "remote"] = "local",
+    continue_from_checkpoint: bool = False,
+    clear_run: bool = False,
+    clear_recent_entries: bool = False,
+    set_appid_list: list[int] | None = None,
+    max_minutes: int | None = None,
+    hf_repo: str | None = None,
+    align_to_steam_maintenance: bool = True,
+    steam_maintenance_window: MaintenanceWindow | None = None,
+    steam_maint_margin_minutes: float = 30.0,
+    pics_reserve_minutes: float = 0.0,
+    auto_continue_after_maintenance: bool = False,
+) -> str:
+    """Run ``iterate_over_apps``, optionally sleeping through Steam blackouts.
+
+    On ``runtime_budget_exceeded`` with ``auto_continue_after_maintenance`` and
+    maintenance alignment enabled, safe-exit has already run inside the slice.
+    Sleep until blackout end + margin, then start another slice with
+    ``continue_from_checkpoint=True`` (abandoned app is not in the checkpoint).
+
+    Errors from ``iterate_over_apps`` propagate. ``KeyboardInterrupt`` during
+    sleep propagates. Returns ``drained`` or the last non-retryable status.
+    """
+    maint_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
+    first = True
+
+    while True:
+        status = await iterate_over_apps(
+            base_path=base_path,
+            min_priority=min_priority,
+            until_timestamp_global=until_timestamp_global,
+            workspace=workspace,
+            continue_from_checkpoint=continue_from_checkpoint if first else True,
+            clear_run=clear_run if first else False,
+            clear_recent_entries=clear_recent_entries if first else False,
+            set_appid_list=set_appid_list,
+            max_minutes=max_minutes,
+            hf_repo=hf_repo,
+            align_to_steam_maintenance=align_to_steam_maintenance,
+            steam_maintenance_window=maint_window,
+            steam_maint_margin_minutes=steam_maint_margin_minutes,
+            pics_reserve_minutes=pics_reserve_minutes if first else 0.0,
+        )
+        first = False
+
+        if status != "runtime_budget_exceeded":
+            return status
+
+        if not auto_continue_after_maintenance or not align_to_steam_maintenance:
+            return status
+
+        sleep_seconds = seconds_until_after_blackout(
+            window=maint_window,
+            margin_minutes=steam_maint_margin_minutes,
+        )
+        if sleep_seconds <= 0:
+            logger.info("budget stop: no maintenance sleep needed (resume immediately)")
+            continue
+
+        hours = sleep_seconds / 3600.0
+
+        logger.info(
+            "budget stop: sleeping %.1fh until after Steam maintenance "
+            "(margin=%s min), then continuing from checkpoint",
+            hours,
+            steam_maint_margin_minutes,
+        )
+
+        try:
+            await asyncio.sleep(sleep_seconds)
+        except asyncio.CancelledError:
+            logger.warning("maintenance sleep cancelled")
+            raise
+
+        logger.info("maintenance wait finished; continuing crawl from checkpoint")
+
+
 def _clear_completed_appids_after_successful_iteration(
     base_path: str | Path,
     *,
@@ -306,7 +390,6 @@ async def gather_reviews_for_one_app(
     max_minutes: int | None,
 ) -> GatherResult:
     """Crawl reviews into the shared open merge batch."""
-
     recent_reviews: list[dict] = []
     until_timestamp = (
         until_timestamp_global if until_timestamp_global is not None else get_recent_timestamp(base_path, appid)
