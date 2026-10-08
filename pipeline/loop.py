@@ -40,6 +40,7 @@ from pipeline.steam_maintenance import (
     MaintenanceWindow,
     default_window,
     effective_max_minutes,
+    in_maintenance_window,
     seconds_until_after_blackout,
 )
 
@@ -81,31 +82,31 @@ async def iterate_over_apps(
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
-    align_to_steam_maintenance: bool = True,
     steam_maintenance_window: MaintenanceWindow | None = None,
     steam_maint_margin_minutes: float = 30.0,
     pics_reserve_minutes: float = 0.0,
 ) -> str:
     start_time = datetime.now(UTC)
     store: HfStore | None = None
-    maint_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
+    maintenance_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
 
-    if align_to_steam_maintenance:
-        capped = effective_max_minutes(
-            max_minutes,
-            margin_minutes=steam_maint_margin_minutes,
-            pics_reserve_minutes=pics_reserve_minutes,
-            now=start_time,
-            window=maint_window,
-        )
-        logger.info(
-            "steam maintenance alignment: requested_max_minutes=%s effective_max_minutes=%s (margin=%s pics_reserve=%s)",
-            max_minutes,
-            capped,
-            steam_maint_margin_minutes,
-            pics_reserve_minutes,
-        )
-        max_minutes = capped
+    # always cap budget so the slice ends before the weekly Steam blackout
+    capped = effective_max_minutes(
+        max_minutes,
+        margin_minutes=steam_maint_margin_minutes,
+        pics_reserve_minutes=pics_reserve_minutes,
+        now=start_time,
+        window=maintenance_window,
+    )
+    logger.info(
+        "steam maintenance alignment: requested_max_minutes=%s effective_max_minutes=%s (margin=%s pics_reserve=%s)",
+        max_minutes,
+        capped,
+        steam_maint_margin_minutes,
+        pics_reserve_minutes,
+    )
+
+    max_minutes = capped
 
     if workspace == "remote":
         if not hf_repo:
@@ -271,7 +272,7 @@ async def iterate_over_apps(
     return "runtime_budget_exceeded" if budget_hit else "drained"
 
 
-async def run_with_maintenance_pauses(
+async def run_with_auto_continue(
     *,
     base_path: str | Path = BASE_PATH,
     min_priority: MinPriority = 0,
@@ -283,23 +284,25 @@ async def run_with_maintenance_pauses(
     set_appid_list: list[int] | None = None,
     max_minutes: int | None = None,
     hf_repo: str | None = None,
-    align_to_steam_maintenance: bool = True,
     steam_maintenance_window: MaintenanceWindow | None = None,
     steam_maint_margin_minutes: float = 30.0,
     pics_reserve_minutes: float = 0.0,
-    auto_continue_after_maintenance: bool = False,
 ) -> str:
-    """Run ``iterate_over_apps``, optionally sleeping through Steam blackouts.
+    """Run ``iterate_over_apps`` in slices until drained.
 
-    On ``runtime_budget_exceeded`` with ``auto_continue_after_maintenance`` and
-    maintenance alignment enabled, safe-exit has already run inside the slice.
-    Sleep until blackout end + margin, then start another slice with
-    ``continue_from_checkpoint=True`` (abandoned app is not in the checkpoint).
+    Each slice always applies Steam maintenance alignment (budget ends before the
+    weekly blackout). On ``runtime_budget_exceeded``, starts another slice with
+    ``continue_from_checkpoint=True`` (abandoned apps are retried). Safe-exit
+    already ran inside the finished slice.
+
+    Sleep only when the next slice would have no usable budget (inside the
+    blackout or only margin left). Mid-week ``max_minutes`` stops continue into
+    the next slice immediately.
 
     Errors from ``iterate_over_apps`` propagate. ``KeyboardInterrupt`` during
     sleep propagates. Returns ``drained`` or the last non-retryable status.
     """
-    maint_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
+    maintenance_window = steam_maintenance_window if steam_maintenance_window is not None else default_window()
     first = True
 
     while True:
@@ -314,8 +317,7 @@ async def run_with_maintenance_pauses(
             set_appid_list=set_appid_list,
             max_minutes=max_minutes,
             hf_repo=hf_repo,
-            align_to_steam_maintenance=align_to_steam_maintenance,
-            steam_maintenance_window=maint_window,
+            steam_maintenance_window=maintenance_window,
             steam_maint_margin_minutes=steam_maint_margin_minutes,
             pics_reserve_minutes=pics_reserve_minutes if first else 0.0,
         )
@@ -324,15 +326,28 @@ async def run_with_maintenance_pauses(
         if status != "runtime_budget_exceeded":
             return status
 
-        if not auto_continue_after_maintenance or not align_to_steam_maintenance:
-            return status
+        # sleep only when the next aligned slice would be empty / in blackout
+        if in_maintenance_window(window=maintenance_window):
+            need_maintenance_sleep = True
+        else:
+            next_budget = effective_max_minutes(
+                max_minutes,
+                margin_minutes=steam_maint_margin_minutes,
+                pics_reserve_minutes=0.0,
+                window=maintenance_window,
+            )
+            need_maintenance_sleep = next_budget is not None and next_budget <= 0
+
+        if not need_maintenance_sleep:
+            logger.info("budget stop: starting next slice immediately (continue_from_checkpoint, no maintenance wait)")
+            continue
 
         sleep_seconds = seconds_until_after_blackout(
-            window=maint_window,
+            window=maintenance_window,
             margin_minutes=steam_maint_margin_minutes,
         )
         if sleep_seconds <= 0:
-            logger.info("budget stop: no maintenance sleep needed (resume immediately)")
+            logger.info("budget stop: maintenance wait is zero; resuming immediately")
             continue
 
         hours = sleep_seconds / 3600.0

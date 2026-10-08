@@ -96,3 +96,99 @@ def test_continuation_story_multi_slice() -> None:
     b_near = effective_max_minutes(350, margin_minutes=30, now=near, window=w)
     assert b_early == 350
     assert b_near == 90  # 120 - 30
+
+
+def test_seconds_until_after_blackout_before_and_inside():
+    from datetime import UTC, datetime
+
+    from pipeline.steam_maintenance import (
+        MaintenanceWindow,
+        blackout_end,
+        seconds_until_after_blackout,
+    )
+
+    w = MaintenanceWindow(weekday=1, start_hour=20, start_minute=0, duration_hours=6)
+    before = datetime(2026, 10, 6, 19, 0, tzinfo=UTC)  # Tue 19:00
+    assert blackout_end(before, w).hour == 2
+    assert abs(seconds_until_after_blackout(before, w, margin_minutes=30) - 7.5 * 3600) < 1
+    inside = datetime(2026, 10, 6, 22, 0, tzinfo=UTC)
+    assert abs(seconds_until_after_blackout(inside, w, margin_minutes=30) - 4.5 * 3600) < 1
+
+
+def test_run_with_auto_continue_retries_after_budget():
+    """mid-week budget: next slice has budget → continue immediately (no sleep)."""
+    import asyncio
+    from unittest.mock import patch
+
+    from pipeline import loop as loop_mod
+
+    calls = {"n": 0}
+    sleeps = []
+
+    async def fake_iterate(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            assert kwargs.get("continue_from_checkpoint") is False
+            return "runtime_budget_exceeded"
+        assert kwargs.get("continue_from_checkpoint") is True
+        return "drained"
+
+    async def track_sleep(sec):
+        sleeps.append(sec)
+
+    async def _run():
+        with (
+            patch.object(loop_mod, "iterate_over_apps", side_effect=fake_iterate),
+            patch.object(loop_mod, "effective_max_minutes", return_value=60),
+            patch.object(loop_mod, "in_maintenance_window", return_value=False),
+            patch.object(loop_mod.asyncio, "sleep", side_effect=track_sleep),
+        ):
+            return await loop_mod.run_with_auto_continue(
+                base_path=".",
+                continue_from_checkpoint=False,
+                max_minutes=350,
+            )
+
+    status = asyncio.run(_run())
+    assert status == "drained"
+    assert calls["n"] == 2
+    assert sleeps == []
+
+
+def test_run_with_auto_continue_sleeps_when_no_next_budget():
+    """next aligned slice would be 0 minutes → sleep until after blackout."""
+    import asyncio
+    from unittest.mock import patch
+
+    from pipeline import loop as loop_mod
+
+    calls = {"n": 0}
+    sleeps = []
+
+    async def fake_iterate(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "runtime_budget_exceeded"
+        return "drained"
+
+    async def track_sleep(sec):
+        sleeps.append(sec)
+
+    async def _run():
+        with (
+            patch.object(loop_mod, "iterate_over_apps", side_effect=fake_iterate),
+            patch.object(loop_mod, "effective_max_minutes", return_value=0),
+            patch.object(loop_mod, "in_maintenance_window", return_value=False),
+            patch.object(loop_mod, "seconds_until_after_blackout", return_value=12.0),
+            patch.object(loop_mod.asyncio, "sleep", side_effect=track_sleep),
+        ):
+            return await loop_mod.run_with_auto_continue(
+                base_path=".",
+                continue_from_checkpoint=False,
+                max_minutes=350,
+            )
+
+    status = asyncio.run(_run())
+    assert status == "drained"
+    assert calls["n"] == 2
+    assert sleeps == [12.0]

@@ -26,7 +26,7 @@ Requires Python 3.12+.
 # catalog (app list + metadata)
 python -m PICS.info_fetcher --base-path . --release-scope unreleased
 
-# reviews (default wall-clock budget 350 minutes; maintenance alignment on by default)
+# reviews (default wall-clock budget 350 minutes; always capped before weekly Steam maintenance)
 python -m pipeline.cli --base-path . --workspace local \
   --min-priority '0+unprioritized' --max-minutes 350
 
@@ -59,16 +59,11 @@ python -m PICS.info_fetcher --base-path . --release-scope unreleased \
 python -m pipeline.cli --base-path . --workspace remote \
   --hf-repo YOUR_USER/YOUR_DATASET --min-priority '0.001+unprioritized'
 
-# long run (large budget; still capped before weekly Steam maintenance by default)
+# long run: continue across budget stops; sleep only for weekly maintenance
 python -m pipeline.cli --base-path . --workspace remote \
   --hf-repo YOUR_USER/YOUR_DATASET --min-priority '0+unprioritized' \
-  --continue-from-checkpoint --max-minutes 10080
-```
-
-Disable maintenance alignment only if you intentionally crawl through the weekly blackout:
-
-```bash
-python -m pipeline.cli ... --no-align-to-steam-maintenance
+  --continue-from-checkpoint --max-minutes 10080 \
+  --auto-continue
 ```
 
 Hub layout: `info/steam_apps_info.db`, `checkpoints/checkpoint.json`, `merged/<ts>.db`.
@@ -116,7 +111,7 @@ python -m pipeline.cli \
 Workflow: `.github/workflows/steam-reviews.yml`.
 
 1. Set repository variable **`HF_DATASET_REPO`** to `user/dataset-name`.
-2. Configure HF OIDC or a token secret as needed.
+2. Configure HF OIDC or a token secret as needed (do not put tokens in the workflow file).
 3. **Run workflow** → operation **`boot`** for a full first pass (`0+unprioritized`), or **`custom`** with a priority threshold.
 
 Scheduled cadences (weekly → yearly) use decreasing `min_priority` filters and `+unprioritized`. Continuations resume from the Hub checkpoint without re-running PICS. Default `max_minutes` in the workflow is **350**, with maintenance alignment available as in the CLI.

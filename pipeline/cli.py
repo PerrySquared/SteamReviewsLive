@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 from pipeline import BASE_PATH
-from pipeline.loop import iterate_over_apps, run_with_maintenance_pauses
+from pipeline.loop import iterate_over_apps, run_with_auto_continue
 from pipeline.queue import MinPriority, parse_min_priority
 from pipeline.steam_maintenance import MaintenanceWindow, default_window
 from runlog.config import finalize_logging, setup_logging
@@ -119,16 +119,6 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--align-to-steam-maintenance",
-        dest="align_to_steam_maintenance",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Cap --max-minutes so the run ends before the weekly Steam blackout "
-            "(default Tue 20:00–Wed 02:00 UTC). Disable with --no-align-to-steam-maintenance."
-        ),
-    )
-    parser.add_argument(
         "--steam-maintenance-margin-minutes",
         type=float,
         default=30.0,
@@ -144,14 +134,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--auto-continue-after-maintenance",
-        dest="auto_continue_after_maintenance",
+        "--auto-continue",
+        dest="auto_continue",
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "After a maintenance-aligned budget stop, sleep until blackout end "
-            "+ margin and continue from checkpoint in the same process. "
-            "Off by default (GHA should exit). Use on long-lived VPS runs."
+            "On budget stop, continue another slice from checkpoint in the same "
+            "process until drained. Sleeps only when the next slice has no usable "
+            "time before Steam maintenance; otherwise starts the next slice "
+            "immediately. Off by default (e.g. for hardware-level job time limits)."
         ),
     )
     parser.add_argument(
@@ -196,22 +187,17 @@ def main(argv: list[str] | None = None) -> int:
             "set_appid_list": args.appids,
             "max_minutes": args.max_minutes,
             "hf_repo": args.hf_repo,
-            "align_to_steam_maintenance": args.align_to_steam_maintenance,
             "steam_maintenance_window": _maintenance_window_from_args(args),
             "steam_maint_margin_minutes": args.steam_maintenance_margin_minutes,
             "pics_reserve_minutes": args.pics_reserve_minutes,
         }
-        if args.auto_continue_after_maintenance:
-            status = asyncio.run(
-                run_with_maintenance_pauses(
-                    **run_kwargs,
-                    auto_continue_after_maintenance=True,
-                )
-            )
+        if args.auto_continue:
+            status = asyncio.run(run_with_auto_continue(**run_kwargs))
         else:
             status = asyncio.run(iterate_over_apps(**run_kwargs))
         # clean = queue fully drained with no budget stop or hard error
         clean = status == "drained"
+
     except (KeyboardInterrupt, SystemExit):
         logging.getLogger(__name__).warning("pipeline interrupted")
         clean = False
@@ -220,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.getLogger(__name__).error("%s", exc)
         clean = False
         return 1
+
     finally:
         finalize_logging(clean=clean)
 
