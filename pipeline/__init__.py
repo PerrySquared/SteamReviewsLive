@@ -35,8 +35,6 @@ retry. Successful remote publish deletes those local frozen files.
     - Cold starts: use min_priority modes that include NULLs (e.g. ``0+unprioritized``)
 
 4. Load checkpoint
-    - If checkpoint.min_priority != current min_priority (canonical str)
-      → reset completed_appids
 
 5. Build work queue
     - Select from info.db according to min_priority mode (see above)

@@ -71,10 +71,8 @@ def read_checkpoint(
     checkpoint.setdefault("completed_appids", [])
     checkpoint.setdefault("updated_at", datetime.now(UTC).isoformat())
 
+    # priority is last-run metadata only
     if min_priority is not None:
-        if str(checkpoint["min_priority"]) != str(min_priority):
-            checkpoint["completed_appids"] = []
-            checkpoint["last_completed_appid"] = None
         checkpoint["min_priority"] = str(min_priority)
 
     checkpoint["until_timestamp"] = until_timestamp
