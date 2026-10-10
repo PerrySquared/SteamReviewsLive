@@ -26,7 +26,7 @@ def test_min_priority_change_keeps_completed(tmp: Path) -> None:
 
     ck = read_checkpoint(base, min_priority=0.5)
     assert ck["completed_appids"] == [1]
-    assert ck["min_priority"] == "0.5"
+    assert ck["min_priority"] == 0.5
 
 
 def test_logging_clean_unclean(tmp: Path) -> None:

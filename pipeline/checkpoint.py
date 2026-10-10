@@ -8,14 +8,16 @@ from pathlib import Path
 from typing import Literal
 
 from pipeline import BASE_PATH, CHECKPOINT_FILENAME
-from pipeline.queue import MinPriority
+from pipeline.queue import MaxPriority, MinPriority
 
 
 def write_checkpoint(
     appid: int,
     base_path: str | Path = BASE_PATH,
     *,
-    min_priority: MinPriority = 0,
+    min_priority: MinPriority = None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] = "local",
 ) -> dict:
@@ -23,6 +25,8 @@ def write_checkpoint(
     checkpoint = read_checkpoint(
         base_path,
         min_priority=min_priority,
+        max_priority=max_priority,
+        include_unprioritized=include_unprioritized,
         until_timestamp=until_timestamp,
         workspace=workspace,
     )
@@ -32,14 +36,18 @@ def write_checkpoint(
     checkpoint["completed_appids"] = sorted(completed_appids)
     checkpoint["last_completed_appid"] = int(appid)
     checkpoint["updated_at"] = datetime.now(UTC).isoformat()
+
     _persist_checkpoint(checkpoint, base_path)
+
     return checkpoint
 
 
 def read_checkpoint(
     base_path: str | Path = BASE_PATH,
     *,
-    min_priority: MinPriority | None = None,
+    min_priority: MinPriority = None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool | None = None,
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] | None = None,
 ) -> dict:
@@ -48,11 +56,15 @@ def read_checkpoint(
     if not checkpoint_path.exists():
         checkpoint = _new_checkpoint(
             base_path,
-            min_priority if min_priority is not None else 0,
+            min_priority,
             until_timestamp,
             workspace or "local",
+            max_priority,
+            include_unprioritized if include_unprioritized is not None else False,
         )
+
         _persist_checkpoint(checkpoint, base_path)
+
         return checkpoint
 
     try:
@@ -64,16 +76,22 @@ def read_checkpoint(
         raise TypeError(f"checkpoint must contain a JSON object: {checkpoint_path}")
 
     checkpoint.setdefault("base_path", str(Path(base_path).resolve()))
-    checkpoint.setdefault("min_priority", "0")
+    checkpoint.setdefault("min_priority", None)
+    checkpoint.setdefault("max_priority", None)
+    checkpoint.setdefault("include_unprioritized", False)
     checkpoint.setdefault("until_timestamp", None)
     checkpoint.setdefault("workspace", "local")
     checkpoint.setdefault("last_completed_appid", None)
     checkpoint.setdefault("completed_appids", [])
     checkpoint.setdefault("updated_at", datetime.now(UTC).isoformat())
 
-    # priority is last-run metadata only
+    # filter fields are last-run metadata only
     if min_priority is not None:
-        checkpoint["min_priority"] = str(min_priority)
+        checkpoint["min_priority"] = float(min_priority)
+    if max_priority is not None:
+        checkpoint["max_priority"] = float(max_priority)
+    if include_unprioritized is not None:
+        checkpoint["include_unprioritized"] = bool(include_unprioritized)
 
     checkpoint["until_timestamp"] = until_timestamp
 
@@ -96,10 +114,14 @@ def _new_checkpoint(
     min_priority: MinPriority,
     until_timestamp: int | None,
     workspace: Literal["local", "remote"],
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
 ) -> dict:
     return {
         "base_path": str(Path(base_path).resolve()),
-        "min_priority": str(min_priority),
+        "min_priority": float(min_priority) if min_priority is not None else None,
+        "max_priority": float(max_priority) if max_priority is not None else None,
+        "include_unprioritized": bool(include_unprioritized),
         "until_timestamp": until_timestamp,
         "workspace": workspace,
         "last_completed_appid": None,

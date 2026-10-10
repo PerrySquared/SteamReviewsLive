@@ -9,17 +9,8 @@ from pathlib import Path
 
 from pipeline import BASE_PATH
 from pipeline.loop import iterate_over_apps, run_with_auto_continue
-from pipeline.queue import MinPriority, parse_min_priority
 from pipeline.steam_maintenance import MaintenanceWindow, default_window
 from runlog.config import finalize_logging, setup_logging
-
-
-def _parse_cli_min_priority(value: str) -> MinPriority:
-    """Argparse type: validate and normalize min_priority."""
-    parse_min_priority(value)  # raises ValueError on bad input
-    if value in {"all", "unprioritized"} or value.endswith("+unprioritized"):
-        return value
-    return float(value)
 
 
 def _parse_appid_list(value: str) -> list[int]:
@@ -65,9 +56,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--min-priority",
-        type=_parse_cli_min_priority,
-        default=0.0,
-        help=("Queue filter: number threshold, 'all', 'unprioritized', or '<number>+unprioritized' (default: 0)."),
+        type=float,
+        default=None,
+        help=(
+            "Lower bound on priority (priority >= min). "
+            "If set without --max-priority, max defaults to 1. "
+            "At least one of --min-priority / --max-priority / --include-unprioritized is required."
+        ),
+    )
+    parser.add_argument(
+        "--max-priority",
+        type=float,
+        default=None,
+        help=("Upper bound on priority (priority <= max). If set without --min-priority, min defaults to 0."),
+    )
+    parser.add_argument(
+        "--include-unprioritized",
+        action="store_true",
+        help=("Also queue apps with priority IS NULL. Alone: nulls only. With min/max: band or nulls."),
     )
     parser.add_argument(
         "--until-timestamp",
@@ -179,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
         run_kwargs = {
             "base_path": args.base_path,
             "min_priority": args.min_priority,
+            "max_priority": args.max_priority,
+            "include_unprioritized": args.include_unprioritized,
             "until_timestamp_global": args.until_timestamp,
             "workspace": args.workspace,
             "continue_from_checkpoint": args.continue_from_checkpoint,

@@ -28,14 +28,14 @@ python -m PICS.info_fetcher --base-path . --release-scope unreleased
 
 # reviews (default wall-clock budget 350 minutes; always capped before weekly Steam maintenance)
 python -m pipeline.cli --base-path . --workspace local \
-  --min-priority '0+unprioritized' --max-minutes 350
+  --min-priority 0 --include-unprioritized --max-minutes 350
 
 # specific apps
 python -m pipeline.cli --base-path . --workspace local --appids 730,570
 
 # resume after interrupt / budget stop
 python -m pipeline.cli --base-path . --workspace local \
-  --min-priority '0+unprioritized' --continue-from-checkpoint
+  --min-priority 0 --include-unprioritized --continue-from-checkpoint
 ```
 
 Open batch: `db/merged/<ts>.db.tmp` → freeze to `*.db` on flush. Metadata: `db/info/steam_apps_info.db`.
@@ -57,11 +57,11 @@ python -m PICS.info_fetcher --base-path . --release-scope unreleased \
 
 # reviews → Hub
 python -m pipeline.cli --base-path . --workspace remote \
-  --hf-repo YOUR_USER/YOUR_DATASET --min-priority '0.001+unprioritized'
+  --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0.001 --include-unprioritized
 
 # long run: continue across budget stops; sleep only for weekly maintenance
 python -m pipeline.cli --base-path . --workspace remote \
-  --hf-repo YOUR_USER/YOUR_DATASET --min-priority '0+unprioritized' \
+  --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0 --include-unprioritized \
   --continue-from-checkpoint --max-minutes 10080 \
   --auto-continue
 ```
@@ -101,7 +101,7 @@ python -m pipeline.cli \
   --base-path "$STEAM_BASE" \
   --workspace remote \
   --hf-repo "$HF_DATASET_REPO" \
-  --min-priority '0+unprioritized' \
+  --min-priority 0 --include-unprioritized \
   --continue-from-checkpoint \
   --max-minutes 10080
 ```

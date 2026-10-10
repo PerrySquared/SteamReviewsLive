@@ -133,18 +133,20 @@ from pipeline.checkpoint import read_checkpoint, write_checkpoint
 from pipeline.loop import gather_reviews_for_one_app, iterate_over_apps
 from pipeline.queue import (
     MinPriority,
+    PriorityFilter,
     get_filtered_appids,
-    parse_min_priority,
+    resolve_priority_filter,
 )
 
 __all__ = [
     "BASE_PATH",
     "CHECKPOINT_FILENAME",
     "MinPriority",
+    "PriorityFilter",
     "gather_reviews_for_one_app",
     "get_filtered_appids",
     "iterate_over_apps",
-    "parse_min_priority",
     "read_checkpoint",
+    "resolve_priority_filter",
     "write_checkpoint",
 ]

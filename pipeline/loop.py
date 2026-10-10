@@ -35,7 +35,7 @@ from pipeline.batch_store import (
 )
 from pipeline.checkpoint import _persist_checkpoint, read_checkpoint, write_checkpoint
 from pipeline.hf_store import HfStore
-from pipeline.queue import MinPriority, get_filtered_appids
+from pipeline.queue import MaxPriority, MinPriority, get_filtered_appids
 from pipeline.steam_maintenance import (
     MaintenanceWindow,
     default_window,
@@ -73,7 +73,9 @@ class GatherResult:
 
 async def iterate_over_apps(
     base_path: str | Path = BASE_PATH,
-    min_priority: MinPriority = 0,
+    min_priority: MinPriority = None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
     until_timestamp_global: int | None = None,
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
@@ -120,6 +122,8 @@ async def iterate_over_apps(
             store,
             base_path,
             min_priority=min_priority,
+            max_priority=max_priority,
+            include_unprioritized=include_unprioritized,
             until_timestamp=until_timestamp_global,
             workspace=workspace,
         )
@@ -128,6 +132,8 @@ async def iterate_over_apps(
     checkpoint = read_checkpoint(
         base_path,
         min_priority=min_priority,
+        max_priority=max_priority,
+        include_unprioritized=include_unprioritized,
         until_timestamp=until_timestamp_global,
         workspace=workspace,
     )
@@ -163,7 +169,7 @@ async def iterate_over_apps(
         _persist_checkpoint(checkpoint, base_path)
 
     if set_appid_list is None:
-        appid_list = get_filtered_appids(min_priority, base_path) or []
+        appid_list = get_filtered_appids(base_path, min_priority, max_priority, include_unprioritized) or []
     else:
         appid_list = set_appid_list
 
@@ -219,6 +225,8 @@ async def iterate_over_apps(
                 appid,
                 base_path,
                 min_priority=min_priority,
+                max_priority=max_priority,
+                include_unprioritized=include_unprioritized,
                 until_timestamp=until_timestamp_global,
                 workspace=workspace,
             )
@@ -264,6 +272,8 @@ async def iterate_over_apps(
         _clear_completed_appids_after_successful_iteration(
             base_path,
             min_priority=min_priority,
+            max_priority=max_priority,
+            include_unprioritized=include_unprioritized,
             until_timestamp=until_timestamp_global,
             workspace=workspace,
             store=store,
@@ -275,7 +285,9 @@ async def iterate_over_apps(
 async def run_with_auto_continue(
     *,
     base_path: str | Path = BASE_PATH,
-    min_priority: MinPriority = 0,
+    min_priority: MinPriority = None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
     until_timestamp_global: int | None = None,
     workspace: Literal["local", "remote"] = "local",
     continue_from_checkpoint: bool = False,
@@ -309,6 +321,8 @@ async def run_with_auto_continue(
         status = await iterate_over_apps(
             base_path=base_path,
             min_priority=min_priority,
+            max_priority=max_priority,
+            include_unprioritized=include_unprioritized,
             until_timestamp_global=until_timestamp_global,
             workspace=workspace,
             continue_from_checkpoint=continue_from_checkpoint if first else True,
@@ -375,11 +389,15 @@ def _clear_completed_appids_after_successful_iteration(
     until_timestamp: int | None,
     workspace: Literal["local", "remote"],
     store: HfStore | None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
 ) -> None:
     """reset in-pass progress after a drained run; publish empty completed to Hub when remote"""
     checkpoint = read_checkpoint(
         base_path,
         min_priority=min_priority,
+        max_priority=max_priority,
+        include_unprioritized=include_unprioritized,
         until_timestamp=until_timestamp,
         workspace=workspace,
     )

@@ -35,7 +35,7 @@ from pipeline.hf_store import (
     INFO_DB_REPO_PATH,
     HfStore,
 )
-from pipeline.queue import MinPriority
+from pipeline.queue import MaxPriority, MinPriority
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +176,9 @@ def reconcile_remote_workspace(
     store: HfStore,
     base_path: str | Path,
     *,
-    min_priority: MinPriority = 0,
+    min_priority: MinPriority = None,
+    max_priority: MaxPriority = None,
+    include_unprioritized: bool = False,
     until_timestamp: int | None = None,
     workspace: Literal["local", "remote"] = "remote",
 ) -> Literal["local", "hub"]:
@@ -283,6 +285,8 @@ def reconcile_remote_workspace(
     read_checkpoint(
         base,
         min_priority=min_priority,
+        max_priority=max_priority,
+        include_unprioritized=include_unprioritized,
         until_timestamp=until_timestamp,
         workspace=workspace,
     )
