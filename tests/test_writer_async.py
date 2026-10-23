@@ -22,7 +22,7 @@ def _page(appid: int, n: int, prefix: str) -> list[dict]:
                 "review": f"r{i}",
                 "timestamp_created": 1000 + i,
                 "timestamp_updated": 1000 + i,
-                "author": {"steamid": f"7{appid:06d}{i:010d}"[:17], "personaname": "u"},
+                "author": {"steamid": f"7{appid:06d}{i:010d}"[:17], "num_reviews": 1},
             }
         )
     return out
