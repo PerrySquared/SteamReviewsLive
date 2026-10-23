@@ -1,8 +1,9 @@
-"""Async crawler for Steam app reviews."""
+"""Async crawler for Steam app reviews (IUserReviewsService.GetAppReviews)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -14,39 +15,41 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
+# enums from partner.steamgames.com/doc/webapi/IUserReviewsService
+_FILTER_RECENT = 1
+_PURCHASE_ALL = 1
+_REVIEW_TYPE_ALL = 0
+
 
 class ReviewsCrawler:
     """Fetch Steam reviews using a shared aiohttp session."""
 
-    REVIEWS_API_ENDPOINT = "https://store.steampowered.com/appreviews"
+    # store.steampowered.com/appreviews was disabled 2026-10-22
+    REVIEWS_API_ENDPOINT = "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/"
     MAX_ATTEMPTS: ClassVar[int] = 15
     DELAY_BETWEEN_PAGES: ClassVar[float] = 0.7
     BASE_DELAY: ClassVar[float] = 15.0
     MAX_DELAY: ClassVar[float] = 300.0
     TIMEOUT: ClassVar[aiohttp.ClientTimeout] = aiohttp.ClientTimeout(total=30)
     USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.3"
-    QUERY_PARAMETERS_BASE: ClassVar[dict[str, object]] = {
-        "json": 1,
-        "filter": "recent",  # recent | updated | all
-        "language": "all",  # or "all" / language code
-        # "day_range": "365",  # only meaningful with filter=all
-        "cursor": "*",  # * - begin from the start
-        "review_type": "all",  # all | positive | negative
-        "purchase_type": "all",  # all | steam | non_steam_purchase
-        "num_per_page": 100,  # 1-100
-        "filter_offtopic_activity": 0,  # 0 = include offtopic activity
-    }
+    NUM_PER_PAGE: ClassVar[int] = 100
 
     def __init__(
         self,
         *,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        webapi_key: str | None = None,
     ) -> None:
-        self._merged_headers = {"User-Agent": self.USER_AGENT, **(headers or {})}
+        self._merged_headers = {
+            "User-Agent": self.USER_AGENT,
+            "Accept": "application/json",
+            **(headers or {}),
+        }
         self._timeout = timeout or self.TIMEOUT
+        self._webapi_key = webapi_key
         self.session: aiohttp.ClientSession | None = None
-        # Filled during fetch_app_reviews; read by the pipeline after the generator ends
+        # filled during fetch_app_reviews; read by the pipeline after the generator ends
         self.reviews_counted: int = 0
         self.steam_reviews_total: int | None = None
         self.finish_reason: str | None = None
@@ -67,14 +70,27 @@ class ReviewsCrawler:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
 
+    def _input_json(self, app_id: int, cursor: str) -> dict[str, object]:
+        body: dict[str, object] = {
+            "appid": int(app_id),
+            "filter": _FILTER_RECENT,
+            "languages": ["all"],
+            "review_type": _REVIEW_TYPE_ALL,
+            "purchase_type": _PURCHASE_ALL,
+            "num_per_page": self.NUM_PER_PAGE,
+            "cursor": cursor,
+            # include review-bomb / offtopic
+            "filter_offtopic_activity": False,
+        }
+        return body
+
     async def fetch_app_reviews(
         self, app_id: int, until_timestamp: int | None = None
     ) -> AsyncGenerator[list[dict], None]:
         if self.session is None or self.session.closed:
             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
 
-        full_endpoint = f"{self.REVIEWS_API_ENDPOINT}/{app_id}"
-        parameters = {**self.QUERY_PARAMETERS_BASE}
+        cursor: str = "*"
         seen_cursors: deque[str] = deque(maxlen=50)
         pages = 0
         self.reviews_counted = 0
@@ -82,16 +98,13 @@ class ReviewsCrawler:
         self.finish_reason = None
 
         logger.info(
-            "crawl start app_id=%s filter=%s language=%s purchase_type=%s",
+            "crawl start app_id=%s filter=recent language=all purchase_type=all endpoint=GetAppReviews",
             app_id,
-            parameters.get("filter"),
-            parameters.get("language"),
-            parameters.get("purchase_type"),
         )
 
         try:
             while True:
-                current_cursor = parameters["cursor"]
+                current_cursor = cursor
                 logger.debug("fetch page app_id=%s cursor=%s", app_id, current_cursor)
 
                 # reviews_total only appears on the first page; capture once
@@ -100,8 +113,7 @@ class ReviewsCrawler:
                 fetch_started = time.monotonic()
                 fetched = await self._fetch_single_page(
                     app_id=app_id,
-                    full_endpoint=full_endpoint,
-                    parameters=parameters,
+                    cursor=current_cursor,
                     include_summary=need_summary,
                 )
                 fetch_lasted = time.monotonic() - fetch_started
@@ -130,25 +142,18 @@ class ReviewsCrawler:
 
                 reviews_page, reached_until_date = self.handle_timestamp_cutoff(reviews_page, until_timestamp)
 
-                # start the throttle interval before yielding so page processing
-                # does not add another full delay before the next request
-                next_delay = self.DELAY_BETWEEN_PAGES + random.uniform(0, 0.1)
-
-                yielded_at = time.monotonic()
-                yield reviews_page
-                processing_lasted = time.monotonic() - yielded_at
+                if reviews_page:
+                    yield reviews_page
+                    self.reviews_counted += len(reviews_page)
 
                 pages += 1
-                self.reviews_counted += len(reviews_page)
-
-                # to fetch next page the cursor from a response is needed in the next call
-                parameters["cursor"] = new_cursor
-                # for pylance ony, terminal conditions prevent this ever firing
+                process_lasted = 0.0
                 assert new_cursor is not None
+                cursor = new_cursor
                 seen_cursors.append(new_cursor)
 
-                remaining_delay = max(0.0, next_delay - processing_lasted)
-
+                delay = self.DELAY_BETWEEN_PAGES
+                sleep_for = max(0.0, delay - (fetch_lasted + process_lasted))
                 logger.info(
                     "page saved app_id=%s page=%d count=%d total=%d "
                     "cursor=%s -> %s fetch=%.2fs process=%.2fs delay=%.2fs sleep=%.2fs",
@@ -159,26 +164,28 @@ class ReviewsCrawler:
                     current_cursor,
                     new_cursor,
                     fetch_lasted,
-                    processing_lasted,
-                    next_delay,
-                    remaining_delay,
+                    process_lasted,
+                    delay,
+                    sleep_for,
                 )
 
                 if reached_until_date:
-                    self.finish_reason = "frontier_reached"
+                    self.finish_reason = "until_timestamp"
                     logger.info(
                         "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
                         app_id,
-                        "until_timestamp",
+                        self.finish_reason,
                         pages,
                         self.reviews_counted,
                     )
                     break
 
-                await asyncio.sleep(remaining_delay)
-        finally:
-            # run log lifecycle is owned by runlog.finalize_logging
-            pass
+                if sleep_for > 0:
+                    await asyncio.sleep(sleep_for)
+
+        except asyncio.CancelledError:
+            self.finish_reason = "cancelled"
+            raise
 
     def check_terminal_conditions(
         self,
@@ -190,13 +197,12 @@ class ReviewsCrawler:
         current_cursor: object | str | None,
         seen_cursors: deque[str],
     ) -> bool:
-        # None from _fetch_single_page -> same soft abort as cursor stuck/loop
         if fetched is None:
-            self.finish_reason = "aborted"
-            logger.warning(
+            self.finish_reason = "request_exhausted"
+            logger.error(
                 "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
                 app_id,
-                "none_fetch",
+                self.finish_reason,
                 pages,
                 total_reviews,
             )
@@ -205,14 +211,11 @@ class ReviewsCrawler:
         reviews_page, new_cursor, _summary = fetched
 
         if not reviews_page:
-            if new_cursor and new_cursor != current_cursor and new_cursor not in seen_cursors:
-                return False
-
-            self.finish_reason = "exhausted_page"
+            self.finish_reason = "exhausted"
             logger.info(
                 "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
                 app_id,
-                "empty_page",
+                self.finish_reason,
                 pages,
                 total_reviews,
             )
@@ -223,29 +226,29 @@ class ReviewsCrawler:
             logger.info(
                 "crawl finished app_id=%s reason=%s pages=%d reviews=%d",
                 app_id,
-                "missing_cursor",
+                self.finish_reason,
                 pages,
                 total_reviews,
             )
             return True
 
         if new_cursor == current_cursor:
-            self.finish_reason = "aborted"
-            logger.warning(
+            self.finish_reason = "cursor_stuck"
+            logger.error(
                 "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
                 app_id,
-                "cursor_stuck",
+                self.finish_reason,
                 pages,
                 total_reviews,
             )
             return True
 
         if new_cursor in seen_cursors:
-            self.finish_reason = "aborted"
-            logger.warning(
+            self.finish_reason = "cursor_loop"
+            logger.error(
                 "crawl aborted app_id=%s reason=%s pages=%d reviews=%d",
                 app_id,
-                "cursor_loop",
+                self.finish_reason,
                 pages,
                 total_reviews,
             )
@@ -283,25 +286,59 @@ class ReviewsCrawler:
         self,
         *,
         app_id: int,
-        full_endpoint: str,
-        parameters: dict,
+        cursor: str,
         include_summary: bool = False,
     ) -> tuple[list[dict], str | None, dict | None] | None:
         """Return ``(reviews, cursor, summary)``, or ``None`` after max attempts."""
         assert self.session is not None
 
         attempt = 0
-        cursor = parameters.get("cursor")
-
         while True:
             attempt += 1
+            params: dict[str, str] = {
+                "input_json": json.dumps(
+                    self._input_json(app_id, cursor),
+                    separators=(",", ":"),
+                ),
+            }
+            if self._webapi_key:
+                params["key"] = self._webapi_key
 
             try:
-                async with self.session.get(full_endpoint, params=parameters) as response:
+                async with self.session.get(self.REVIEWS_API_ENDPOINT, params=params) as response:
                     wait_time = self._get_wait_time(response, attempt, self.BASE_DELAY, self.MAX_DELAY)
                     if wait_time == 0:
-                        data = await response.json()
-                        if data.get("success") == 1:
+                        content_type = (response.headers.get("Content-Type") or "").lower()
+                        if "json" not in content_type:
+                            # old store endpoint used to 302 to HTML; treat as hard failure path
+                            text_snip = (await response.text())[:120]
+                            raise aiohttp.ContentTypeError(
+                                response.request_info,
+                                response.history,
+                                status=response.status,
+                                message=(
+                                    f"unexpected mimetype: {content_type!r} url={response.url!s} body={text_snip!r}"
+                                ),
+                            )
+
+                        data = await response.json(content_type=None)
+                        # service envelope: {"response": {...}} — no success field
+                        payload = data.get("response")
+                        if not isinstance(payload, dict):
+                            wait_time = min(
+                                self.BASE_DELAY * (1.8 ** min(attempt, self.MAX_ATTEMPTS)),
+                                self.MAX_DELAY,
+                            ) + random.uniform(0, 2)
+                            logger.warning(
+                                "api logical failure app_id=%s cursor=%s attempt=%d missing response sleep=%.1fs",
+                                app_id,
+                                cursor,
+                                attempt,
+                                wait_time,
+                            )
+                            await response.release()
+                            # fall through to attempt/sleep at bottom of loop
+                        else:
                             if attempt > 1:
                                 logger.info(
                                     "request recovered app_id=%s cursor=%s after attempt=%d",
@@ -312,26 +349,19 @@ class ReviewsCrawler:
 
                             summary = None
                             if include_summary:
-                                raw_summary = data.get("query_summary")
+                                raw_summary = payload.get("query_summary")
                                 if isinstance(raw_summary, dict):
                                     summary = raw_summary
 
+                            reviews = payload.get("reviews") or []
+                            if not isinstance(reviews, list):
+                                reviews = []
+
                             return (
-                                data.get("reviews", []) or [],
-                                data.get("cursor"),
+                                reviews,
+                                payload.get("cursor"),
                                 summary,
                             )
-
-                        # retry delay for malformed successful responses
-                        wait_time = self.BASE_DELAY
-                        logger.warning(
-                            "api logical failure app_id=%s cursor=%s attempt=%d success=%r sleep=%.1fs",
-                            app_id,
-                            cursor,
-                            attempt,
-                            data.get("success"),
-                            wait_time,
-                        )
                     else:
                         logger.warning(
                             "http retry app_id=%s cursor=%s attempt=%d status=%d sleep=%.1fs",
@@ -341,8 +371,7 @@ class ReviewsCrawler:
                             response.status,
                             wait_time,
                         )
-
-                    await response.release()
+                        await response.release()
 
             except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
                 wait_time = self._get_wait_time(exc, attempt, self.BASE_DELAY, self.MAX_DELAY)
@@ -420,7 +449,9 @@ async def _main() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     async with ReviewsCrawler() as crawler:
-        crawler.fetch_app_reviews(1395520)
+        async for page in crawler.fetch_app_reviews(10):
+            print(len(page), page[0].get("recommendationid") if page else None)
+            break
 
 
 if __name__ == "__main__":

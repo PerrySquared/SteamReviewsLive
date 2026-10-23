@@ -5,7 +5,7 @@ Continuously crawl Steam store reviews into open-batch SQLite files, with option
 ## How it works
 
 1. **PICS + Store API** maintain an app catalog in `steam_apps_info.db` (ids, types, release fields, priority).
-2. **Reviews crawl** walks the Steam `appreviews` API with `filter=recent`, page by page, into a shared open batch (`db/merged/<ts>.db.tmp`).
+2. **Reviews crawl** walks Steam `IUserReviewsService/GetAppReviews` (Recent), page by page, into a shared open batch (`db/merged/<ts>.db.tmp`).
 3. **First pass** for an app goes from the newest review backward until the list ends. **Later passes** stop at a stored **RecentEntry** frontier (a few newest timestamps), so only new reviews are fetched.
 4. **Trusted finishes** update priority, optional RunData, RecentEntry, and checkpoint. Aborts remove that app's rows from the open batch.
 5. **Open batch size** defaults to **3 GiB** (`OPEN_BATCH_BYTES`). On flush, `*.db.tmp` is renamed to `*.db` and (in remote mode) published.
@@ -24,17 +24,17 @@ Requires Python 3.12+.
 
 ```bash
 # catalog (app list + metadata)
-python -m PICS.info_fetcher --base-path . --release-scope unreleased
+python -m PICS.info_fetcher --release-scope unreleased
 
 # reviews (default wall-clock budget 350 minutes; always capped before weekly Steam maintenance)
-python -m pipeline.cli --base-path . --workspace local \
+python -m pipeline.cli --workspace local \
   --min-priority 0 --include-unprioritized --max-minutes 350
 
 # specific apps
-python -m pipeline.cli --base-path . --workspace local --appids 730,570
+python -m pipeline.cli --workspace local --appids 730,570
 
 # resume after interrupt / budget stop
-python -m pipeline.cli --base-path . --workspace local \
+python -m pipeline.cli --workspace local \
   --min-priority 0 --include-unprioritized --continue-from-checkpoint
 ```
 
@@ -52,15 +52,15 @@ export OPEN_BATCH_BYTES=$((3 * 1024 * 1024 * 1024))   # e.g. freeze when above 3
 export HF_TOKEN=hf_...   # write token, or use GHA OIDC
 
 # catalog → Hub
-python -m PICS.info_fetcher --base-path . --release-scope unreleased \
+python -m PICS.info_fetcher --release-scope unreleased \
   --workspace remote --hf-repo YOUR_USER/YOUR_DATASET
 
 # reviews → Hub
-python -m pipeline.cli --base-path . --workspace remote \
+python -m pipeline.cli --workspace remote \
   --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0.001 --include-unprioritized
 
 # long run: continue across budget stops; sleep only for weekly maintenance
-python -m pipeline.cli --base-path . --workspace remote \
+python -m pipeline.cli --workspace remote \
   --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0 --include-unprioritized \
   --continue-from-checkpoint --max-minutes 10080 \
   --auto-continue
@@ -119,7 +119,7 @@ Scheduled cadences (weekly → yearly) use decreasing `min_priority` filters and
 ## Combine published batches
 
 ```bash
-python -m db.combine_merged --base-path . --output all_reviews.db
+python -m db.combine_merged --output all_reviews.db
 ```
 
 Unions `db/merged/*.db` (or explicit paths). Upserts on `recommendationid` / `steamid` / etc.; later files win on conflict.

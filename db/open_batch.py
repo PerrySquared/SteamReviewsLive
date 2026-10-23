@@ -17,7 +17,7 @@ from sqlalchemy import create_engine, delete, func, select, union
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
+from db.reviews_models import Author, Game, Hardware, Model, Review
 
 MERGED_DIR = "merged"
 
@@ -170,7 +170,6 @@ def delete_app_from_open_batch(base_path: str | Path, appid: int) -> None:
             review_ids = select(Review.recommendationid).where(Review.appid == appid)
             steamids = list(session.scalars(select(Review.steamid).where(Review.appid == appid).distinct()).all())
 
-            session.execute(delete(Reaction).where(Reaction.recommendationid.in_(review_ids)))
             session.execute(delete(Hardware).where(Hardware.recommendationid.in_(review_ids)))
             session.execute(delete(Review).where(Review.appid == appid))
             session.execute(

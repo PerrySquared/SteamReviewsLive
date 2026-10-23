@@ -12,7 +12,6 @@ Natural keys (same as the writer)::
   games       → appid
   reviews     → recommendationid
   hardwares   → recommendationid
-  reactions   → (recommendationid, reaction_type)
 
 Usage::
 
@@ -34,7 +33,7 @@ from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.orm import Session
 from tqdm import tqdm
 
-from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
+from db.reviews_models import Author, Game, Hardware, Model, Review
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +44,6 @@ _MERGE_MODELS: tuple[tuple[type[Model], str | list[str], tuple[str, ...]], ...] 
         "steamid",
         (
             "steamid",
-            "personaname",
-            "profile_url",
-            "avatar",
-            "num_games_owned",
             "num_reviews",
         ),
     ),
@@ -81,7 +76,6 @@ _MERGE_MODELS: tuple[tuple[type[Model], str | list[str], tuple[str, ...]], ...] 
             "primarily_steam_deck",
             "developer_response",
             "timestamp_dev_responded",
-            "app_release_date",
         ),
     ),
     (
@@ -89,30 +83,12 @@ _MERGE_MODELS: tuple[tuple[type[Model], str | list[str], tuple[str, ...]], ...] 
         "recommendationid",
         (
             "recommendationid",
-            "manufacturer",
-            "model",
-            "dx_video_card",
-            "dx_vendorid",
-            "dx_deviceid",
-            "num_gpu",
-            "system_ram",
             "os",
-            "cpu_vendor",
             "cpu_name",
-            "gaming_device_type",
-            "dx_driver_version",
             "adapter_description",
-            "driver_version",
-            "driver_date",
+            "system_ram",
             "vram_size",
-            "screen_width",
-            "screen_height",
         ),
-    ),
-    (
-        Reaction,
-        ["recommendationid", "reaction_type"],
-        ("recommendationid", "reaction_type", "count"),
     ),
 )
 
@@ -211,7 +187,6 @@ def _merge_one_file(
         "games": 0,
         "reviews": 0,
         "hardwares": 0,
-        "reactions": 0,
     }
 
     src_eng = _engine_for(src_path)
@@ -272,7 +247,6 @@ def merge_fragments(
         "games": 0,
         "reviews": 0,
         "hardwares": 0,
-        "reactions": 0,
         "input_reviews": total_reviews,
         "input_bytes": total_bytes,
     }

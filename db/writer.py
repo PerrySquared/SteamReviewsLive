@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from db.open_batch import delete_app_from_open_batch, ensure_open_batch
-from db.reviews_models import Author, Game, Hardware, Model, Reaction, Review
+from db.reviews_models import Author, Game, Hardware, Model, Review
 
 
 class Writer:
@@ -76,17 +76,12 @@ class Writer:
         if self.session is None:
             raise RuntimeError("writer not open; use 'async with Writer(...)'")
 
-        reviews = (
-            reviews_page.get("reviews", [])
-            if isinstance(reviews_page, dict)
-            else reviews_page
-        )
+        reviews = reviews_page.get("reviews", []) if isinstance(reviews_page, dict) else reviews_page
 
         authors: dict[str, dict] = {}
         games: dict[int, dict] = {}
         reviews_to_write: dict[str, dict] = {}
         hardware: dict[str, dict] = {}
-        reactions: dict[tuple[str, int], dict] = {}
 
         for review_data in reviews:
             try:
@@ -94,7 +89,7 @@ class Writer:
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
 
-            author, game, review, hardware_row, reaction_rows = parsed
+            author, game, review, hardware_row = parsed
 
             authors[author["steamid"]] = author
             games[game["appid"]] = game
@@ -103,25 +98,14 @@ class Writer:
             if hardware_row is not None:
                 hardware[hardware_row["recommendationid"]] = hardware_row
 
-            for reaction in reaction_rows:
-                key = (reaction["recommendationid"], reaction["reaction_type"])
-                reactions[key] = reaction
-
         if not reviews_to_write:
             return
 
         async with self.session.begin():
             await self._upsert(Author, list(authors.values()), "steamid")
             await self._upsert(Game, list(games.values()), "appid")
-            await self._upsert(
-                Review, list(reviews_to_write.values()), "recommendationid"
-            )
+            await self._upsert(Review, list(reviews_to_write.values()), "recommendationid")
             await self._upsert(Hardware, list(hardware.values()), "recommendationid")
-            await self._upsert(
-                Reaction,
-                list(reactions.values()),
-                ["recommendationid", "reaction_type"],
-            )
 
         self._wrote_rows = True
 
@@ -156,34 +140,21 @@ class Writer:
             )
         )
 
-    def _prepare_review(
-        self, review_data: dict
-    ) -> tuple[dict, dict, dict, dict | None, list[dict]]:
+    def _prepare_review(self, review_data: dict) -> tuple[dict, dict, dict, dict | None]:
         author_data = review_data["author"]
         appid = int(review_data.get("appid", self.appid_to_write))
         voted_up = review_data["voted_up"]
         recommendationid_value = review_data["recommendationid"]
         steamid_value = author_data["steamid"]
 
-        if (
-            not recommendationid_value
-            or not steamid_value
-            or not appid
-            or voted_up is None
-        ):
-            raise ValueError(
-                "recommendationid, author.steamid, voted_up, and appid are required"
-            )
+        if not recommendationid_value or not steamid_value or not appid or voted_up is None:
+            raise ValueError("recommendationid, author.steamid, voted_up, and appid are required")
 
         recommendationid = str(recommendationid_value)
         steamid = str(steamid_value)
 
         author = {
             "steamid": steamid,
-            "personaname": author_data.get("personaname"),
-            "profile_url": author_data.get("profile_url"),
-            "avatar": author_data.get("avatar"),
-            "num_games_owned": author_data.get("num_games_owned"),
             "num_reviews": author_data.get("num_reviews"),
         }
 
@@ -214,52 +185,20 @@ class Writer:
             "primarily_steam_deck": review_data.get("primarily_steam_deck"),
             "developer_response": review_data.get("developer_response"),
             "timestamp_dev_responded": review_data.get("timestamp_dev_responded"),
-            "app_release_date": review_data.get("app_release_date"),
         }
 
         hardware_data = review_data.get("hardware")
         hardware = None
-        if hardware_data is not None:
+        if hardware_data is not None and isinstance(hardware_data, dict):
             hardware = {
                 "recommendationid": recommendationid,
-                **{
-                    column: hardware_data.get(column)
-                    for column in (
-                        "manufacturer",
-                        "model",
-                        "dx_video_card",
-                        "dx_vendorid",
-                        "dx_deviceid",
-                        "num_gpu",
-                        "system_ram",
-                        "os",
-                        "cpu_vendor",
-                        "cpu_name",
-                        "gaming_device_type",
-                        "dx_driver_version",
-                        "adapter_description",
-                        "driver_version",
-                        "driver_date",
-                        "vram_size",
-                        "screen_width",
-                        "screen_height",
-                    )
-                },
+                "os": hardware_data.get("os"),
+                "cpu_name": hardware_data.get("cpu_name"),
+                "adapter_description": hardware_data.get("adapter_description"),
+                "system_ram": (
+                    None if hardware_data.get("system_ram") is None else str(hardware_data.get("system_ram"))
+                ),
+                "vram_size": hardware_data.get("vram_size"),
             }
 
-        reaction_data = review_data.get("reactions", []) or []
-        if isinstance(reaction_data, dict):
-            reaction_data = [
-                {"reaction_type": reaction_type, "count": count}
-                for reaction_type, count in reaction_data.items()
-            ]
-        reactions = [
-            {
-                "recommendationid": recommendationid,
-                "reaction_type": int(reaction["reaction_type"]),
-                "count": int(reaction["count"]),
-            }
-            for reaction in reaction_data
-        ]
-
-        return author, game, review, hardware, reactions
+        return author, game, review, hardware

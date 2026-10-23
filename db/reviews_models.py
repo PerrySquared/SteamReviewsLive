@@ -3,10 +3,10 @@ from __future__ import annotations
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Float,
     ForeignKey,
     Integer,
     MetaData,
-    SmallInteger,
     String,
     Text,
 )
@@ -31,13 +31,11 @@ class Model(DeclarativeBase):
 
 
 class Author(Model):
+    """Author fields returned by GetAppReviews."""
+
     __tablename__ = "authors"
 
     steamid: Mapped[str] = mapped_column(String(17), primary_key=True)
-    personaname: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    profile_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    avatar: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    num_games_owned: Mapped[int | None] = mapped_column(Integer, nullable=True)
     num_reviews: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     reviews: Mapped[list[Review]] = relationship(
@@ -92,7 +90,7 @@ class Review(Model):
     voted_up: Mapped[bool] = mapped_column(Boolean)
     votes_up: Mapped[int | None] = mapped_column(Integer, nullable=True)
     votes_funny: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    weighted_vote_score: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    weighted_vote_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     comment_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     steam_purchase: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -107,21 +105,16 @@ class Review(Model):
         nullable=True,
     )
 
-    app_release_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
-
     hardware: Mapped[Hardware | None] = relationship(
         back_populates="review",
         uselist=False,
         cascade="all, delete-orphan",
     )
 
-    reactions: Mapped[list[Reaction]] = relationship(
-        back_populates="review",
-        cascade="all, delete-orphan",
-    )
-
 
 class Hardware(Model):
+    """Hardware block from GetAppReviews."""
+
     __tablename__ = "hardwares"
 
     recommendationid: Mapped[str] = mapped_column(
@@ -134,39 +127,9 @@ class Hardware(Model):
         back_populates="hardware",
     )
 
-    manufacturer: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    model: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    dx_video_card: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    dx_vendorid: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    dx_deviceid: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    num_gpu: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    system_ram: Mapped[str | None] = mapped_column(String(32), nullable=True)
     os: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    cpu_vendor: Mapped[str | None] = mapped_column(String(128), nullable=True)
     cpu_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    gaming_device_type: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
-    dx_driver_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
     adapter_description: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    driver_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    driver_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # API returns system_ram as a string (e.g. "31831")
+    system_ram: Mapped[str | None] = mapped_column(String(32), nullable=True)
     vram_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    screen_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    screen_height: Mapped[int | None] = mapped_column(Integer, nullable=True)
-
-
-class Reaction(Model):
-    """One reaction type in a review (composite PK)."""
-
-    __tablename__ = "reactions"
-
-    recommendationid: Mapped[str] = mapped_column(
-        String(32),
-        ForeignKey("reviews.recommendationid"),
-        primary_key=True,
-    )
-    reaction_type: Mapped[int] = mapped_column(Integer, primary_key=True)
-    count: Mapped[int | None] = mapped_column(Integer, nullable=True)
-
-    review: Mapped[Review] = relationship(
-        back_populates="reactions",
-    )

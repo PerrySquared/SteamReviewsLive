@@ -174,7 +174,7 @@ def make_fragment(
         s.merge(Game(appid=appid))
         for i in range(n_reviews):
             sid = f"7{appid:06d}{i:010d}"[:17]
-            s.merge(Author(steamid=sid, personaname=f"u{i}"))
+            s.merge(Author(steamid=sid, num_reviews=i))
             s.merge(
                 Review(
                     recommendationid=f"{prefix}_{i}",
