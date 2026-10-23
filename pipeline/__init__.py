@@ -126,7 +126,7 @@ Hub layout::
 
 from pathlib import Path
 
-BASE_PATH = Path(__file__).resolve().parent.parent
+BASE_PATH = Path(__file__).resolve().parent.parent / "data"
 CHECKPOINT_FILENAME = "checkpoint.json"
 
 from pipeline.checkpoint import read_checkpoint, write_checkpoint

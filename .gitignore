@@ -21,3 +21,6 @@ wheels/
 
 # checkpoints
 checkpoints/
+
+# local crawl workspace (db, checkpoints, runlog under repo)
+data/

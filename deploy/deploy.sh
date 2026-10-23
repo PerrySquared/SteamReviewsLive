@@ -143,7 +143,7 @@ interactive_setup() {
   else
     default_repo="${HOME}/apps/SteamReviewsLive"
   fi
-  default_base="${HOME}/data/steamreviews"
+  default_base="${default_repo}/data"
 
   prompt_var REPO_DIR \
     "Path to this repo (directory with pipeline/, db/, pyproject.toml)" \
