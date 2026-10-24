@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Merge Steam Reviews Live ``merged/*.db`` shards into one SQLite file.
 
-Standalone helper for the Hugging Face dataset repo. Requires only the Python
-standard library (3.10+).
+Standalone helper for the Hugging Face dataset. Python 3.10+, stdlib only.
 
-Example:
+Example::
 
     python hf_merge_shards.py -o steam_reviews_all.db --dir merged
 """
@@ -17,11 +16,7 @@ import sys
 from pathlib import Path
 
 _TABLES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
-    (
-        "authors",
-        ("steamid",),
-        ("steamid", "num_reviews"),
-    ),
+    ("authors", ("steamid",), ("steamid", "num_reviews")),
     ("games", ("appid",), ("appid",)),
     (
         "reviews",
@@ -128,48 +123,31 @@ def _upsert_sql(table: str, pk: tuple[str, ...], cols: tuple[str, ...]) -> str:
     updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in pk)
     if updates:
         return (
-            f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) "
-            f"ON CONFLICT({conflict}) DO UPDATE SET {updates}"
+            f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO UPDATE SET {updates}"
         )
-    return (
-        f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) "
-        f"ON CONFLICT({conflict}) DO NOTHING"
-    )
-
-
-def _table_exists(con: sqlite3.Connection, name: str) -> bool:
-    row = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
-        (name,),
-    ).fetchone()
-    return row is not None
-
-
-def _source_columns(con: sqlite3.Connection, table: str) -> set[str]:
-    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+    return f"INSERT INTO {table} ({col_list}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO NOTHING"
 
 
 def merge_shard(dst: sqlite3.Connection, src_path: Path) -> dict[str, int]:
-    """Upsert rows; ignore source columns that this schema no longer has."""
     counts: dict[str, int] = {}
-    uri = f"file:{src_path.resolve()}?mode=ro"
-    src = sqlite3.connect(uri, uri=True)
+    src = sqlite3.connect(f"file:{src_path.resolve()}?mode=ro", uri=True)
     try:
         for table, pk, cols in _TABLES:
-            if not _table_exists(src, table):
+            names = {r[1] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if table not in names:
                 counts[table] = 0
                 continue
-            available = _source_columns(src, table)
+            available = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
             use_cols = tuple(c for c in cols if c in available)
             if not use_cols or any(k not in available for k in pk):
                 counts[table] = 0
                 continue
             col_list = ", ".join(use_cols)
-            rows = src.execute(f"SELECT {col_list} FROM {table}")
+
             sql = _upsert_sql(table, pk, use_cols)
             n = 0
             batch: list[tuple] = []
-            for row in rows:
+            for row in src.execute(f"SELECT {col_list} FROM {table}"):
                 batch.append(row)
                 if len(batch) >= _CHUNK:
                     dst.executemany(sql, batch)
@@ -198,11 +176,7 @@ def collect_inputs(paths: list[Path], directory: Path | None) -> list[Path]:
     out: list[Path] = []
     for f in sorted(files, key=lambda x: x.name):
         rp = f.resolve()
-        if rp in seen:
-            continue
-        if f.suffix.lower() != ".db":
-            continue
-        if f.name.endswith(".db.tmp"):
+        if rp in seen or f.suffix.lower() != ".db" or f.name.endswith(".db.tmp"):
             continue
         seen.add(rp)
         out.append(f)
@@ -210,9 +184,7 @@ def collect_inputs(paths: list[Path], directory: Path | None) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Merge Steam Reviews Live merged/*.db shards into one SQLite DB."
-    )
+    parser = argparse.ArgumentParser(description="Merge Steam Reviews Live merged/*.db shards into one SQLite DB.")
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--dir", type=Path, default=None)
     parser.add_argument("inputs", nargs="*", type=Path)
@@ -232,24 +204,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         dst.executescript(_schema_sql())
         dst.execute("PRAGMA foreign_keys=OFF")
-        dst.execute("PRAGMA journal_mode=WAL")
-        dst.execute("PRAGMA synchronous=NORMAL")
 
         totals = {t: 0 for t, _, _ in _TABLES}
         for i, shard in enumerate(shards, 1):
             print(f"[{i}/{len(shards)}] {shard}", flush=True)
             counts = merge_shard(dst, shard)
-            for t, n in counts.items():
-                totals[t] = totals.get(t, 0) + n
-                print(f"    {t}: {n} rows upserted", flush=True)
-
+            for tname, n in counts.items():
+                totals[tname] = totals.get(tname, 0) + n
+                print(f"    {tname}: {n} rows upserted", flush=True)
         if args.vacuum:
             print("VACUUM...", flush=True)
             dst.execute("VACUUM")
 
         print("\nDone.", flush=True)
-        for t, n in totals.items():
-            print(f"  {t}: {n} source rows processed", flush=True)
+        for tname, n in totals.items():
+            print(f"  {tname}: {n} source rows processed", flush=True)
         print(f"  output: {args.output.resolve()}", flush=True)
     finally:
         dst.close()
