@@ -15,7 +15,8 @@
 # Non-interactive (CI / automation): export vars then:
 #   DEPLOY_NONINTERACTIVE=1 ./deploy/vps_deploy.sh --check
 # Required env: HF_TOKEN, HF_DATASET_REPO, STEAM_BASE, REPO_DIR
-# Optional: GIT_URL, MIN_PRIORITY, SMOKE_APPIDS, SMOKE_UNTIL_DAYS, RUN_USER
+# Optional: GIT_URL, MIN_PRIORITY, INCLUDE_UNPRIORITIZED, STEAM_WEBAPI_KEY,
+#           SMOKE_APPIDS, SMOKE_UNTIL_DAYS, RUN_USER
 # =============================================================================
 set -euo pipefail
 
@@ -28,7 +29,9 @@ GIT_URL="${GIT_URL:-skip}"
 RUN_USER="${RUN_USER:-${SUDO_USER:-${USER:-steamcrawl}}}"
 SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
 SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
-MIN_PRIORITY="${MIN_PRIORITY:-0.001+unprioritized}"
+MIN_PRIORITY="${MIN_PRIORITY:-0}"
+INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
+STEAM_WEBAPI_KEY="${STEAM_WEBAPI_KEY:-}"
 
 # Env file written by this script (chmod 600); also read on later runs
 ENV_FILE="${STEAMREVIEWS_ENV_FILE:-$HOME/.config/steamreviews.env}"
@@ -55,7 +58,9 @@ load_env_file() {
     STEAM_BASE="${STEAM_BASE:-}"
     REPO_DIR="${REPO_DIR:-}"
     GIT_URL="${GIT_URL:-skip}"
-    MIN_PRIORITY="${MIN_PRIORITY:-0.001+unprioritized}"
+    MIN_PRIORITY="${MIN_PRIORITY:-0}"
+    INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
+    STEAM_WEBAPI_KEY="${STEAM_WEBAPI_KEY:-}"
     SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
     SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
   fi
@@ -169,8 +174,17 @@ interactive_setup() {
     "${GIT_URL:-skip}"
 
   prompt_var MIN_PRIORITY \
-    "Production --min-priority filter" \
-    "${MIN_PRIORITY:-0.001+unprioritized}"
+    "Production --min-priority (numeric; default 0)" \
+    "${MIN_PRIORITY:-0}"
+
+  prompt_var INCLUDE_UNPRIORITIZED \
+    "Include unprioritized apps? 1=yes 0=no" \
+    "${INCLUDE_UNPRIORITIZED:-1}"
+
+  prompt_var STEAM_WEBAPI_KEY \
+    "Optional Steam WebAPI publisher key (empty = anonymous)" \
+    "${STEAM_WEBAPI_KEY:-}" \
+    --secret
 
   prompt_var SMOKE_APPIDS \
     "Comma-separated appids for smoke test" \
@@ -293,6 +307,10 @@ export HF_DATASET_REPO=${HF_DATASET_REPO}
 export STEAM_BASE=${STEAM_BASE}
 export REPO_DIR=${REPO_DIR}
 export MIN_PRIORITY=${MIN_PRIORITY}
+INCLUDE_UNPRIORITIZED=${INCLUDE_UNPRIORITIZED}
+STEAM_WEBAPI_KEY=${STEAM_WEBAPI_KEY}
+export INCLUDE_UNPRIORITIZED=${INCLUDE_UNPRIORITIZED}
+export STEAM_WEBAPI_KEY=${STEAM_WEBAPI_KEY}
 export SMOKE_APPIDS=${SMOKE_APPIDS}
 export SMOKE_UNTIL_DAYS=${SMOKE_UNTIL_DAYS}
 EOF
@@ -336,12 +354,17 @@ run_crawl() {
   activate_venv
   export_env
   cd "$REPO_DIR"
+  local pflags=(--min-priority "$MIN_PRIORITY")
+  if [[ "${INCLUDE_UNPRIORITIZED}" == "1" || "${INCLUDE_UNPRIORITIZED}" == "true" || "${INCLUDE_UNPRIORITIZED}" == "yes" ]]; then
+    pflags+=(--include-unprioritized)
+  fi
   python -m pipeline.cli \
     --base-path "$STEAM_BASE" \
     --workspace remote \
     --hf-repo "$HF_DATASET_REPO" \
-    --min-priority "$MIN_PRIORITY" \
-    --continue-from-checkpoint
+    "${pflags[@]}" \
+    --continue-from-checkpoint \
+    --auto-continue
 }
 
 install_systemd_unit() {
@@ -363,7 +386,9 @@ ExecStart=${REPO_DIR}/.venv/bin/python -m pipeline.cli \\
   --workspace remote \\
   --hf-repo ${HF_DATASET_REPO} \\
   --min-priority ${MIN_PRIORITY} \\
-  --continue-from-checkpoint
+  --include-unprioritized \\
+  --continue-from-checkpoint \\
+  --auto-continue
 Nice=10
 TimeoutStopSec=1800
 
