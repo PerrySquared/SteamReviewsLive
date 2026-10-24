@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -51,6 +52,8 @@ class ReviewsCrawler:
             **(headers or {}),
         }
         self._timeout = timeout or self.TIMEOUT
+        # optional publisher key for higher rate limits (STEAM_WEBAPI_KEY)
+        self._webapi_key = os.environ.get("STEAM_WEBAPI_KEY") or None
         self.session: aiohttp.ClientSession | None = None
         # filled during fetch_app_reviews; read by the pipeline after the generator ends
         self.reviews_counted: int = 0
@@ -299,8 +302,13 @@ class ReviewsCrawler:
             attempt += 1
 
             try:
-                # GetAppReviews is a service method: single input_json parameter
-                params = {"input_json": json.dumps(parameters, separators=(",", ":"))}
+                # GetAppReviews: input_json body; key is a separate optional query field
+                params: dict[str, str] = {
+                    "input_json": json.dumps(parameters, separators=(",", ":")),
+                }
+                if self._webapi_key:
+                    params["key"] = self._webapi_key
+
                 async with self.session.get(self.REVIEWS_API_ENDPOINT, params=params) as response:
                     wait_time = self._get_wait_time(response, attempt, self.BASE_DELAY, self.MAX_DELAY)
                     if wait_time == 0:
