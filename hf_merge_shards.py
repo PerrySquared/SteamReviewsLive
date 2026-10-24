@@ -133,7 +133,7 @@ def merge_shard(dst: sqlite3.Connection, src_path: Path) -> dict[str, int]:
     src = sqlite3.connect(f"file:{src_path.resolve()}?mode=ro", uri=True)
     try:
         for table, pk, cols in _TABLES:
-            names = {r[1] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if table not in names:
                 counts[table] = 0
                 continue
