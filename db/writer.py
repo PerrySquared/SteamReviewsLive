@@ -1,4 +1,4 @@
-"""write review pages into the shared open merge batch (db/merged/open.db)"""
+"""write review pages into the shared open merge batch (db/merged/<ts>.db.tmp)"""
 
 from __future__ import annotations
 

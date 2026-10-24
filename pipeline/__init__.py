@@ -46,13 +46,13 @@ retry. Successful remote publish deletes those local frozen files.
     a. Writer drops any leftover rows for this appid in the open batch
     b. Dedupe frontier: newest RecentEntry timestamp for the app, unless
        until_timestamp_global overrides
-    c. Crawl Steam appreviews (filter=recent) until:
+    c. Crawl GetAppReviews (filter=Recent) until:
             - the global until_timestamp is reached, or
             - the app RecentEntry frontier is reached, or
             - pages/cursors are exhausted, or
             - a non-trusted abort (cursor stuck/loop, fetch failure)
     d. Writer upserts pages into the shared open batch
-            ``db/merged/<ts>.db.tmp`` (authors, games, reviews, hardware, reactions)
+            ``db/merged/<ts>.db.tmp`` (authors, games, reviews, hardwares)
     e. Trusted finish (exhausted_page / exhausted_cursor / frontier_reached):
             - recalculate and write priority
             - optional RunData when API total_reviews is present
