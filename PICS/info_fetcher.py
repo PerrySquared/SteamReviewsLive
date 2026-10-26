@@ -40,6 +40,11 @@ class InfoFetcher:
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
     USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
 
+    # PICS get_product_info can time out or drop on Steam CM blips; retry per chunk.
+    PICS_PRODUCT_INFO_ATTEMPTS: ClassVar[int] = 5
+    PICS_PRODUCT_INFO_TIMEOUT: ClassVar[int] = 30  # seconds; steam default is 15
+    PICS_PRODUCT_INFO_BACKOFF: ClassVar[float] = 5.0
+
     def __init__(self, base_path: str | Path) -> None:
         self.db_path = Path(base_path) / "db" / "info" / "steam_apps_info.db"
 
@@ -182,8 +187,54 @@ class InfoFetcher:
         return filtered_appids
 
     def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
+        """Fetch product info for ``ids`` with retries on timeout / disconnect."""
         self._log(f"  PICS request: {len(ids)} AppIDs")
-        info = client.get_product_info(apps=ids, auto_access_tokens=False) or {}
+        info: dict = {}
+        last_exc: BaseException | None = None
+
+        for attempt in range(1, self.PICS_PRODUCT_INFO_ATTEMPTS + 1):
+            try:
+                if not getattr(client, "logged_on", False):
+                    self._log("  PICS client not logged on; re-authenticating")
+                    if not self.login_anonymous(client):
+                        raise RuntimeError("anonymous Steam re-login failed during PICS probe")
+
+                info = (
+                    client.get_product_info(
+                        apps=ids,
+                        auto_access_tokens=False,
+                        timeout=self.PICS_PRODUCT_INFO_TIMEOUT,
+                    )
+                    or {}
+                )
+                last_exc = None
+                break
+
+            except Exception as exc:  # noqa: BLE001 - CM/timeouts surface as mixed types
+                last_exc = exc
+                sleep_seconds = self.PICS_PRODUCT_INFO_BACKOFF**attempt
+                self._log(
+                    f"  PICS request failed attempt={attempt}/{self.PICS_PRODUCT_INFO_ATTEMPTS} "
+                    f"{type(exc).__name__}: {exc}; reconnect/backoff {sleep_seconds:.1f}s"
+                )
+
+                try:
+                    client.logout()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                try:
+                    client.disconnect()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+                time.sleep(sleep_seconds)
+
+                if not self.login_anonymous(client):
+                    self._log("  PICS re-login failed after disconnect; will retry request if attempts remain")
+
+        if last_exc is not None:
+            raise last_exc
+
         self._log("  PICS response received")
         found: list[dict] = []
 
