@@ -34,7 +34,7 @@ class InfoFetcher:
     BATCH: ClassVar[int] = 5000
     BATCH_PAUSE: ClassVar[float] = 0.5
     CHECKPOINT: ClassVar[int] = 100_000
-    STORE_DELAY: ClassVar[float] = 1.0
+    STORE_DELAY: ClassVar[float] = 0.9
     STORE_JITTER: ClassVar[float] = 0.2
     STORE_TIMEOUT: ClassVar[int] = 20
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
