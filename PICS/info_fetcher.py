@@ -564,6 +564,21 @@ def main(
     parser.add_argument("--vacuum", action="store_true", help="Run SQLite VACUUM after update.")
 
     parser.add_argument(
+        "--force-pull-info",
+        action="store_true",
+        help=(
+            "With --workspace remote: replace local info.db with Hub even when local "
+            "has more apps rows. Default keeps the richer catalog."
+        ),
+    )
+
+    parser.add_argument(
+        "--force-publish-info",
+        action="store_true",
+        help=("Allow publishing local info.db even when it has fewer apps than Hub."),
+    )
+
+    parser.add_argument(
         "--workspace",
         choices=("local", "remote"),
         default="local",
@@ -591,8 +606,8 @@ def main(
             store = HfStore(args.hf_repo)
             InfoFetcher._log(f"HF auth mode: {store.auth_mode_hint()}")
             store.ensure_repo()
-            # Clean-slate pull so incremental PICS starts from Hub info.db.
-            store.pull_workspace(args.base_path)
+            # Count-aware pull: keep local info.db when it has more apps than Hub.
+            store.pull_workspace(args.base_path, force_info=args.force_pull_info)
 
         result = InfoFetcher(args.base_path).update(
             scan_to=args.scan_to,
@@ -603,7 +618,7 @@ def main(
         )
 
         if store is not None:
-            store.publish_info_db(args.base_path)
+            store.publish_info_db(args.base_path, force=args.force_publish_info)
             InfoFetcher._log("published info.db to HF")
 
     except (OSError, RuntimeError, ValueError) as exc:

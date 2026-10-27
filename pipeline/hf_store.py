@@ -26,6 +26,8 @@ from __future__ import annotations
 import logging
 import os
 import random
+import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,7 +78,7 @@ class HfStore:
 
         except (EntryNotFoundError, RepositoryNotFoundError, OSError, ValueError):
             return False
-        except Exception:
+        except Exception:  # noqa: BLE001
             # older hub clients may lack file_exists
             try:
                 self._api.get_paths_info(
@@ -86,7 +88,7 @@ class HfStore:
                 )
                 return True
 
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return False
 
     def download_file(self, path_in_repo: str, local_path: Path) -> bool:
@@ -111,21 +113,98 @@ class HfStore:
 
         return True
 
-    def pull_workspace(self, base_path: str | Path) -> None:
-        """Replace local info.db + checkpoint with Hub copies (clean slate).
+    @staticmethod
+    def apps_count(path: str | Path) -> int | None:
+        """Return COUNT(*) FROM apps, or None if the file is missing/unreadable.
 
-        Existing local files are removed first so a failed or partial download
-        cannot leave a mix of stale local state and Hub state.
+        Prefer this over file size: WAL leftovers and vacuum state make size a
+        weak signal; row count matches catalog progress directly.
+        """
+        path = Path(path)
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+
+        try:
+            with sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM apps").fetchone()
+
+            return int(row[0]) if row else 0
+
+        except Exception as exc:  # noqa: BLE001 - corrupt/partial download
+            logger.warning("apps_count failed path=%s err=%s", path, exc)
+
+            return None
+
+    def pull_workspace(
+        self,
+        base_path: str | Path,
+        *,
+        force_info: bool = False,
+    ) -> None:
+        """Align local info.db + checkpoint with Hub, without clobbering a richer catalog.
+
+        info.db: download Hub to a temp file and compare ``COUNT(apps)``. Keep local
+        when local_count >= hub_count unless ``force_info``. Missing local takes Hub
+        when present. Hub richer than local installs Hub.
+
+        checkpoint: replaced from Hub when present; left alone if Hub has none.
         """
         base = Path(base_path)
         info_local = base / "db" / "info" / "steam_apps_info.db"
         checkpoint_local = base / "checkpoints" / "checkpoint.json"
+        info_local.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_local.parent.mkdir(parents=True, exist_ok=True)
 
-        info_local.unlink(missing_ok=True)
-        checkpoint_local.unlink(missing_ok=True)
+        # --- info.db: count-aware ---
+        local_n = self.apps_count(info_local)
+        hub_tmp = Path(tempfile.mkstemp(prefix="hf_info_", suffix=".db", dir=str(info_local.parent))[1])
+        try:
+            hub_ok = self.download_file(INFO_DB_REPO_PATH, hub_tmp)
+            hub_n = self.apps_count(hub_tmp) if hub_ok else None
 
-        self.download_file(INFO_DB_REPO_PATH, info_local)
-        self.download_file(CHECKPOINT_REPO_PATH, checkpoint_local)
+            if not hub_ok and local_n is None:
+                logger.info("pull info: neither local nor Hub info.db present")
+                hub_tmp.unlink(missing_ok=True)
+
+            elif not hub_ok and local_n is not None:
+                logger.info("pull info: Hub missing; keeping local apps=%s", local_n)
+                hub_tmp.unlink(missing_ok=True)
+
+            elif force_info or local_n is None or (hub_n is not None and hub_n > local_n):
+                hub_tmp.replace(info_local)
+                logger.info(
+                    "pull info: installed Hub apps=%s (was local=%s force=%s)",
+                    hub_n,
+                    local_n,
+                    force_info,
+                )
+
+            else:
+                # local >= hub (including equal): keep local
+                hub_tmp.unlink(missing_ok=True)
+                logger.info(
+                    "pull info: keeping local apps=%s (Hub apps=%s); pass force_info to overwrite",
+                    local_n,
+                    hub_n,
+                )
+
+        finally:
+            if hub_tmp.is_file():
+                hub_tmp.unlink(missing_ok=True)
+
+        # checkpoint: Hub when present; leave local if Hub has none
+        ck_tmp = Path(tempfile.mkstemp(prefix="hf_ckpt_", suffix=".json", dir=str(checkpoint_local.parent))[1])
+        try:
+            if self.download_file(CHECKPOINT_REPO_PATH, ck_tmp):
+                ck_tmp.replace(checkpoint_local)
+                logger.info("pull checkpoint: installed from Hub")
+            else:
+                ck_tmp.unlink(missing_ok=True)
+                logger.info("pull checkpoint: Hub missing; leaving local as-is")
+
+        finally:
+            if ck_tmp.is_file():
+                ck_tmp.unlink(missing_ok=True)
 
     def commit_paths(
         self,
@@ -253,15 +332,48 @@ class HfStore:
 
         self.commit_paths(files, commit_message=msg)
 
-    def publish_info_db(self, base_path: str | Path) -> None:
-        """Upload info.db alone (e.g. after a PICS job)."""
-        local = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+    def publish_info_db(
+        self,
+        base_path: str | Path,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Upload info.db alone (e.g. after a PICS job).
 
-        if local.is_file():
-            self.commit_paths(
-                [(local, INFO_DB_REPO_PATH)],
-                commit_message="update info.db",
-            )
+        Refuses to replace a Hub catalog that has **more** apps than local unless
+        ``force`` is set — stops an empty/stub local from wiping Hub after a bad pull.
+        """
+        import tempfile
+
+        local = Path(base_path) / "db" / "info" / "steam_apps_info.db"
+        if not local.is_file():
+            logger.warning("publish_info_db: local info.db missing, skip")
+            return
+
+        local_n = self.apps_count(local)
+        if local_n is None:
+            raise RuntimeError(f"local info.db unreadable: {local}")
+
+        if not force and self.file_exists(INFO_DB_REPO_PATH):
+            hub_tmp = Path(tempfile.mkstemp(prefix="hf_info_pub_", suffix=".db")[1])
+            try:
+                if self.download_file(INFO_DB_REPO_PATH, hub_tmp):
+                    hub_n = self.apps_count(hub_tmp)
+                    if hub_n is not None and hub_n > local_n:
+                        raise RuntimeError(
+                            f"refusing to publish info.db: local apps={local_n} < Hub apps={hub_n}. "
+                            "Fix local catalog or pass force=True."
+                        )
+
+            finally:
+                hub_tmp.unlink(missing_ok=True)
+
+        self.commit_paths(
+            [(local, INFO_DB_REPO_PATH)],
+            commit_message=f"update info.db (apps={local_n})",
+        )
+
+        logger.info("published info.db apps=%s", local_n)
 
     def auth_mode_hint(self) -> str:
         """Non-secret description of how auth will be resolved (for logs)."""
