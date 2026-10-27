@@ -47,7 +47,7 @@ from pipeline.steam_maintenance import (
 logger = logging.getLogger(__name__)
 
 AMOUNT_OF_STORED_REVIEWS = 5
-TRUSTED_FINISH_REASONS = frozenset({"exhausted_page", "exhausted_cursor", "frontier_reached"})
+TRUSTED_FINISH_REASONS = frozenset({"exhausted_pages", "exhausted_cursor", "frontier_reached"})
 # abs(counted - expected) > max(FLOOR, REL * expected) -> notable discrepancy
 RUN_COUNT_MARGIN_FLOOR = 10
 RUN_COUNT_MARGIN_REL = 0.001
