@@ -185,28 +185,6 @@ class HfStore:
             if hub_tmp.is_file():
                 hub_tmp.unlink(missing_ok=True)
 
-    def pull_checkpoint(self, base_path: str | Path) -> None:
-        """Install Hub checkpoint.json when present; leave local if Hub has none.
-
-        Used by pipeline workspace bootstrap only — not by info_fetcher.
-        """
-        base = Path(base_path)
-        checkpoint_local = base / "checkpoints" / "checkpoint.json"
-        checkpoint_local.parent.mkdir(parents=True, exist_ok=True)
-
-        ck_tmp = Path(tempfile.mkstemp(prefix="hf_ckpt_", suffix=".json", dir=str(checkpoint_local.parent))[1])
-        try:
-            if self.download_file(CHECKPOINT_REPO_PATH, ck_tmp):
-                ck_tmp.replace(checkpoint_local)
-                logger.info("pull checkpoint: installed from Hub")
-            else:
-                ck_tmp.unlink(missing_ok=True)
-                logger.info("pull checkpoint: Hub missing; leaving local as-is")
-
-        finally:
-            if ck_tmp.is_file():
-                ck_tmp.unlink(missing_ok=True)
-
     def commit_paths(
         self,
         files: list[tuple[Path, str]],
