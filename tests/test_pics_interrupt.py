@@ -109,7 +109,7 @@ def test_interrupt_mid_id_scan_keeps_scanned_to(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     calls = {"n": 0}
 
-    def probe(session, database, client, ids):
+    def probe(session, database, client, ids, **kwargs):
         calls["n"] += 1
         # first chunk ok — write a fake app and let real commit path advance scanned_to
         if calls["n"] == 1:
@@ -154,7 +154,7 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
 
     fetcher = InfoFetcher(root)
 
-    def probe(session, database, client, ids):
+    def probe(session, database, client, ids, **kwargs):
         database.upsert_apps(
             session,
             [
@@ -312,7 +312,7 @@ def test_interrupt_mid_pics_verify_keeps_store_dates(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     verify_calls = {"n": 0}
 
-    def probe(session, database, client, ids):
+    def probe(session, database, client, ids, **kwargs):
         verify_calls["n"] += 1
         raise RuntimeError("simulated kill mid-PICS verify")
 
@@ -361,7 +361,7 @@ def test_resume_after_mid_scan_continues_from_scanned_to(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     seen_first_ids: list[list[int]] = []
 
-    def probe(session, database, client, ids):
+    def probe(session, database, client, ids, **kwargs):
         seen_first_ids.append(list(ids))
         return 0, set()
 
