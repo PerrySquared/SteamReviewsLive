@@ -188,7 +188,11 @@ class InfoFetcher:
 
     def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
         """Fetch product info for ``ids`` with retries on timeout / disconnect."""
-        self._log(f"  PICS request: {len(ids)} AppIDs")
+        if ids:
+            self._log(f"  PICS request: {len(ids)} AppIDs range={min(ids)}-{max(ids)}")
+        else:
+            self._log("  PICS request: 0 AppIDs")
+
         info: dict = {}
         last_exc: BaseException | None = None
 
@@ -267,19 +271,36 @@ class InfoFetcher:
         database: InfoDatabase,
         client: SteamClient,
         ids: list[int],
+        *,
+        phase: str = "pics",
     ) -> tuple[int, set[int]]:
         """Upsert PICS rows; return (upsert_count, appids needing Store from this PICS pass)."""
         total = 0
         pics_new_or_state_changed: set[int] = set()
 
-        for i in range(0, len(ids), self.BATCH):
+        n_batches = max(1, (len(ids) + self.BATCH - 1) // self.BATCH) if ids else 0
+        if ids:
+            self._log(f"  PICS phase={phase}: {len(ids)} ids in {n_batches} batch(es)")
+
+        for batch_i, i in enumerate(range(0, len(ids), self.BATCH), start=1):
             chunk = ids[i : i + self.BATCH]
+
+            self._log(
+                f"  PICS phase={phase} batch {batch_i}/{n_batches}: "
+                f"{len(chunk)} ids [{chunk[0]}..{chunk[-1]}] "
+                f"(progress {i}/{len(ids)})"
+            )
+
             entries = self.probe_pics(client, chunk)
             pics_new_or_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
             total += database.upsert_apps(session, entries)
             done = min(i + self.BATCH, len(ids))
 
-            self._log(f"  PICS: {done}/{len(ids)} IDs, {len(entries)} game/dlc, DB updated")
+            self._log(
+                f"  PICS phase={phase} batch {batch_i}/{n_batches} done: "
+                f"{done}/{len(ids)} IDs, {len(entries)} game/dlc upserted"
+            )
+
             time.sleep(self.BATCH_PAUSE)
 
         return total, pics_new_or_state_changed
@@ -362,12 +383,15 @@ class InfoFetcher:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as http:
             with database.session() as session:
                 for index, appid in enumerate(appids, start=1):
+                    self._log(f"  Store API ping {index}/{len(appids)} appid={appid}")
+
                     coming_soon, date_raw = await self.fetch_store_release_date(http, appid)
                     if database.update_release_data(session, appid, coming_soon, date_raw):
                         release_dates_updated += 1
 
                     self._log(
-                        f"  Store: {index}/{len(appids)} appid={appid} release={date_raw!r} coming_soon={coming_soon}"
+                        f"  Store API result {index}/{len(appids)} appid={appid} "
+                        f"release={date_raw!r} coming_soon={coming_soon}"
                     )
 
                     await asyncio.sleep(self.STORE_DELAY + random.uniform(0.0, self.STORE_JITTER))
@@ -413,7 +437,9 @@ class InfoFetcher:
                     # changelist only - schedule-due Store + PICS verify run after
                     probe_ids = list(dict.fromkeys(changed_ids))
                     if probe_ids:
-                        n, from_pics_filtered = self.probe_pics_and_upsert(session, database, client, probe_ids)
+                        n, from_pics_filtered = self.probe_pics_and_upsert(
+                            session, database, client, probe_ids, phase="incremental"
+                        )
                         upserted += n
                         pics_new_or_state_changed |= from_pics_filtered
 
@@ -445,7 +471,9 @@ class InfoFetcher:
 
                         ids = list(range(chunk_start, chunk_end + 1))
 
-                        count, from_pics_filtered = self.probe_pics_and_upsert(session, database, client, ids)
+                        count, from_pics_filtered = self.probe_pics_and_upsert(
+                            session, database, client, ids, phase="id-scan"
+                        )
                         upserted += count
                         pics_new_or_state_changed |= from_pics_filtered
 
@@ -496,7 +524,7 @@ class InfoFetcher:
                 if verify_ids:
                     self._log(f"pics state verify: {len(verify_ids)} unreleased apps with due date / not coming soon")
 
-                    n, _ = self.probe_pics_and_upsert(session, database, client, verify_ids)
+                    n, _ = self.probe_pics_and_upsert(session, database, client, verify_ids, phase="state-verify")
                     upserted += n
 
                     session.commit()
