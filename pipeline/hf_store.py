@@ -135,27 +135,21 @@ class HfStore:
 
             return None
 
-    def pull_workspace(
+    def pull_info_db(
         self,
         base_path: str | Path,
         *,
-        force_info: bool = False,
+        force: bool = False,
     ) -> None:
-        """Align local info.db + checkpoint with Hub, without clobbering a richer catalog.
+        """Align local info.db with Hub using ``COUNT(apps)`` (never touches checkpoint).
 
-        info.db: download Hub to a temp file and compare ``COUNT(apps)``. Keep local
-        when local_count >= hub_count unless ``force_info``. Missing local takes Hub
-        when present. Hub richer than local installs Hub.
-
-        checkpoint: replaced from Hub when present; left alone if Hub has none.
+        Keep local when local_count >= hub_count unless ``force``. Missing local takes
+        Hub when present. Hub richer than local installs Hub.
         """
         base = Path(base_path)
         info_local = base / "db" / "info" / "steam_apps_info.db"
-        checkpoint_local = base / "checkpoints" / "checkpoint.json"
         info_local.parent.mkdir(parents=True, exist_ok=True)
-        checkpoint_local.parent.mkdir(parents=True, exist_ok=True)
 
-        # --- info.db: count-aware ---
         local_n = self.apps_count(info_local)
         hub_tmp = Path(tempfile.mkstemp(prefix="hf_info_", suffix=".db", dir=str(info_local.parent))[1])
         try:
@@ -170,20 +164,19 @@ class HfStore:
                 logger.info("pull info: Hub missing; keeping local apps=%s", local_n)
                 hub_tmp.unlink(missing_ok=True)
 
-            elif force_info or local_n is None or (hub_n is not None and hub_n > local_n):
+            elif force or local_n is None or (hub_n is not None and hub_n > local_n):
                 hub_tmp.replace(info_local)
                 logger.info(
                     "pull info: installed Hub apps=%s (was local=%s force=%s)",
                     hub_n,
                     local_n,
-                    force_info,
+                    force,
                 )
 
             else:
-                # local >= hub (including equal): keep local
                 hub_tmp.unlink(missing_ok=True)
                 logger.info(
-                    "pull info: keeping local apps=%s (Hub apps=%s); pass force_info to overwrite",
+                    "pull info: keeping local apps=%s (Hub apps=%s); pass force to overwrite",
                     local_n,
                     hub_n,
                 )
@@ -192,7 +185,15 @@ class HfStore:
             if hub_tmp.is_file():
                 hub_tmp.unlink(missing_ok=True)
 
-        # checkpoint: Hub when present; leave local if Hub has none
+    def pull_checkpoint(self, base_path: str | Path) -> None:
+        """Install Hub checkpoint.json when present; leave local if Hub has none.
+
+        Used by pipeline workspace bootstrap only — not by info_fetcher.
+        """
+        base = Path(base_path)
+        checkpoint_local = base / "checkpoints" / "checkpoint.json"
+        checkpoint_local.parent.mkdir(parents=True, exist_ok=True)
+
         ck_tmp = Path(tempfile.mkstemp(prefix="hf_ckpt_", suffix=".json", dir=str(checkpoint_local.parent))[1])
         try:
             if self.download_file(CHECKPOINT_REPO_PATH, ck_tmp):

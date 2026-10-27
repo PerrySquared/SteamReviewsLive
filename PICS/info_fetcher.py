@@ -34,7 +34,7 @@ class InfoFetcher:
     BATCH: ClassVar[int] = 5000
     BATCH_PAUSE: ClassVar[float] = 0.5
     CHECKPOINT: ClassVar[int] = 100_000
-    STORE_DELAY: ClassVar[float] = 0.9
+    STORE_DELAY: ClassVar[float] = 1.0
     STORE_JITTER: ClassVar[float] = 0.2
     STORE_TIMEOUT: ClassVar[int] = 20
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
@@ -634,8 +634,7 @@ def main(
             store = HfStore(args.hf_repo)
             InfoFetcher._log(f"HF auth mode: {store.auth_mode_hint()}")
             store.ensure_repo()
-            # Count-aware pull: keep local info.db when it has more apps than Hub.
-            store.pull_workspace(args.base_path, force_info=args.force_pull_info)
+            store.pull_info_db(args.base_path, force=args.force_pull_info)
 
         result = InfoFetcher(args.base_path).update(
             scan_to=args.scan_to,
