@@ -15,8 +15,9 @@
 # Non-interactive (CI / automation): export vars then:
 #   DEPLOY_NONINTERACTIVE=1 ./deploy/deploy.sh --check
 # Required env: HF_TOKEN, HF_DATASET_REPO, STEAM_BASE, REPO_DIR
-# Optional: GIT_URL, MIN_PRIORITY, MAX_PRIORITY, INCLUDE_UNPRIORITIZED, MAX_MINUTES,
-#           AUTO_CONTINUE, SMOKE_APPIDS, SMOKE_UNTIL_DAYS, RUN_USER
+# Optional: GIT_URL, MIN_PRIORITY, MAX_PRIORITY, INCLUDE_UNPRIORITIZED,
+#           MAX_MINUTES, AUTO_CONTINUE, STEAM_WEBAPI_KEY,
+#           SMOKE_APPIDS, SMOKE_UNTIL_DAYS, RUN_USER
 # =============================================================================
 set -euo pipefail
 
@@ -30,10 +31,11 @@ RUN_USER="${RUN_USER:-${SUDO_USER:-${USER:-steamcrawl}}}"
 SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
 SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
 MIN_PRIORITY="${MIN_PRIORITY:-0}"
-INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
 MAX_PRIORITY="${MAX_PRIORITY:-}"
+INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
 MAX_MINUTES="${MAX_MINUTES:-10080}"
 AUTO_CONTINUE="${AUTO_CONTINUE:-1}"
+STEAM_WEBAPI_KEY="${STEAM_WEBAPI_KEY:-}"
 
 # Env file written by this script (chmod 600); also read on later runs
 ENV_FILE="${STEAMREVIEWS_ENV_FILE:-$HOME/.config/steamreviews.env}"
@@ -65,17 +67,25 @@ load_env_file() {
     INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
     MAX_MINUTES="${MAX_MINUTES:-10080}"
     AUTO_CONTINUE="${AUTO_CONTINUE:-1}"
+    STEAM_WEBAPI_KEY="${STEAM_WEBAPI_KEY:-}"
     SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
     SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
   fi
 }
 
 prompt_var() {
-  # prompt_var NAME "Help text" [default] [--secret]
-  local name="$1" help="$2" default="${3:-}" secret=0
-  if [[ "${4:-}" == "--secret" ]]; then
-    secret=1
-  fi
+  # prompt_var NAME "Help text" [default] [--secret] [--optional]
+  # --optional allows empty answer (MAX_PRIORITY, optional API key).
+  local name="$1" help="$2" default="${3:-}"
+  local secret=0 optional=0
+  local a
+  for a in "${@:4}"; do
+    case "$a" in
+      --secret) secret=1 ;;
+      --optional) optional=1 ;;
+    esac
+  done
+
   local current="${!name:-}"
   if ! is_placeholder "$current"; then
     if [[ "$secret" -eq 1 ]]; then
@@ -99,35 +109,37 @@ prompt_var() {
   echo
   echo "  $help"
   local reply
-  if [[ "$secret" -eq 1 ]]; then
-    while true; do
-      read -r -s -p "  $name: " reply
-      echo
-      if [[ -n "$reply" ]]; then
-        printf -v "$name" '%s' "$reply"
-        break
+  while true; do
+    if [[ "$secret" -eq 1 ]]; then
+      if [[ "$optional" -eq 1 ]]; then
+        read -r -s -p "  $name [empty=skip]: " reply
+      else
+        read -r -s -p "  $name: " reply
       fi
-      echo "  (required)"
-    done
-  else
-    while true; do
+      echo
+    else
       if [[ -n "$default" ]]; then
         read -r -p "  $name [$default]: " reply
         reply="${reply:-$default}"
+      elif [[ "$optional" -eq 1 ]]; then
+        read -r -p "  $name [empty=ok]: " reply
       else
         read -r -p "  $name: " reply
       fi
-      if [[ -n "$reply" ]]; then
-        printf -v "$name" '%s' "$reply"
-        break
-      elif [[ "$name" == "MAX_PRIORITY" ]]; then
-        printf -v "$name" '%s' ""
-        break
-      fi
-      echo "  (required)"
-    done
-  fi
+    fi
+
+    if [[ -n "$reply" ]]; then
+      printf -v "$name" '%s' "$reply"
+      break
+    fi
+    if [[ "$optional" -eq 1 ]]; then
+      eval "${name}="
+      break
+    fi
+    echo "  (required)"
+  done
 }
+
 
 interactive_setup() {
   local need_hf="${1:-1}"  # 0 = skip HF token (local verify)
@@ -155,7 +167,7 @@ interactive_setup() {
   else
     default_repo="${HOME}/apps/SteamReviewsLive"
   fi
-  default_base="${HOME}/data/steamreviews"
+  default_base="${default_repo}/data"
 
   prompt_var REPO_DIR \
     "Path to this repo (directory with pipeline/, db/, pyproject.toml)" \
@@ -181,24 +193,30 @@ interactive_setup() {
     "${GIT_URL:-skip}"
 
   prompt_var MIN_PRIORITY \
-    "Production --min-priority (float; empty if using only --include-unprioritized)" \
+    "Production --min-priority (numeric; default 0 = all prioritized apps at/above 0)" \
     "${MIN_PRIORITY:-0}"
 
   prompt_var MAX_PRIORITY \
-    "Production --max-priority inclusive (empty = CLI default when min is set)" \
-    "${MAX_PRIORITY:-}"
+    "Optional --max-priority inclusive upper bound (empty = no upper bound / CLI default)" \
+    "${MAX_PRIORITY:-}" \
+    --optional
 
   prompt_var INCLUDE_UNPRIORITIZED \
-    "Also queue priority IS NULL? 1=yes 0=no" \
+    "Include unprioritized apps (priority IS NULL)? 1=yes 0=no" \
     "${INCLUDE_UNPRIORITIZED:-1}"
 
   prompt_var MAX_MINUTES \
-    "Crawl wall-clock budget minutes (VPS long run: 10080)" \
+    "Crawl wall-clock budget minutes (VPS long run default 10080)" \
     "${MAX_MINUTES:-10080}"
 
   prompt_var AUTO_CONTINUE \
-    "VPS: continue slices until drained (1=yes). Use 0 for one-shot / GHA-like" \
+    "Continue slices until queue drains? 1=yes 0=one shot" \
     "${AUTO_CONTINUE:-1}"
+
+  prompt_var STEAM_WEBAPI_KEY \
+    "Optional Steam WebAPI publisher key (empty = anonymous reviews API)" \
+    "${STEAM_WEBAPI_KEY:-}" \
+    --secret --optional
 
   prompt_var SMOKE_APPIDS \
     "Comma-separated appids for smoke test" \
@@ -247,8 +265,12 @@ export_env() {
   export HF_TOKEN
   export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
   export HF_DATASET_REPO
+  export HF_REPO="${HF_REPO:-$HF_DATASET_REPO}"
   export STEAM_BASE
   export REPO_DIR
+  export MIN_PRIORITY MAX_PRIORITY INCLUDE_UNPRIORITIZED MAX_MINUTES AUTO_CONTINUE
+  export STEAM_WEBAPI_KEY
+  export SMOKE_APPIDS SMOKE_UNTIL_DAYS
 }
 
 activate_venv() {
@@ -318,16 +340,17 @@ write_env_file() {
 export HF_TOKEN=${HF_TOKEN}
 export HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
 export HF_DATASET_REPO=${HF_DATASET_REPO}
+export HF_REPO=${HF_DATASET_REPO}
 export STEAM_BASE=${STEAM_BASE}
 export REPO_DIR=${REPO_DIR}
-export HF_REPO=${HF_DATASET_REPO}
 export MIN_PRIORITY=${MIN_PRIORITY}
 export MAX_PRIORITY=${MAX_PRIORITY}
 export INCLUDE_UNPRIORITIZED=${INCLUDE_UNPRIORITIZED}
 export MAX_MINUTES=${MAX_MINUTES}
 export AUTO_CONTINUE=${AUTO_CONTINUE}
+export STEAM_WEBAPI_KEY=${STEAM_WEBAPI_KEY}
 export SMOKE_APPIDS=${SMOKE_APPIDS}
-export SMOKE_UNTIL_DAYS=${SMOKE_UNTIL_DAYS}
+export SMOKE_UNTIL_DAYS=${SMOKE_UNTIL_DAYS:-30}
 EOF
   chmod 600 "$dest"
   info "wrote $dest (chmod 600)"
@@ -345,36 +368,6 @@ api = HfApi(token=os.environ.get("HF_TOKEN"))
 api.create_repo(repo_id=repo, repo_type="dataset", exist_ok=True, private=True)
 print("ok", repo)
 PY
-}
-
-
-
-# Append priority / budget flags for production crawl (mutates name passed as $1)
-append_pipeline_run_flags() {
-  local -n _flags=$1
-  local has_prio=0
-  if [[ -n "${MIN_PRIORITY:-}" ]]; then
-    _flags+=(--min-priority "$MIN_PRIORITY")
-    has_prio=1
-  fi
-  if [[ -n "${MAX_PRIORITY:-}" ]]; then
-    _flags+=(--max-priority "$MAX_PRIORITY")
-    has_prio=1
-  fi
-  if [[ "${INCLUDE_UNPRIORITIZED:-1}" == "1" || "${INCLUDE_UNPRIORITIZED:-}" == "true" ]]; then
-    _flags+=(--include-unprioritized)
-    has_prio=1
-  fi
-  if [[ "$has_prio" -eq 0 ]]; then
-    die "set MIN_PRIORITY and/or MAX_PRIORITY and/or INCLUDE_UNPRIORITIZED=1"
-  fi
-  _flags+=(--continue-from-checkpoint)
-  if [[ -n "${MAX_MINUTES:-}" ]]; then
-    _flags+=(--max-minutes "$MAX_MINUTES")
-  fi
-  if [[ "${AUTO_CONTINUE:-1}" == "1" || "${AUTO_CONTINUE:-}" == "true" ]]; then
-    _flags+=(--auto-continue)
-  fi
 }
 
 run_smoke() {
@@ -404,25 +397,34 @@ run_crawl() {
     --base-path "$STEAM_BASE"
     --workspace remote
     --hf-repo "$HF_DATASET_REPO"
+    --continue-from-checkpoint
   )
-  append_pipeline_run_flags cmd
+  if [[ -n "${MIN_PRIORITY}" ]]; then
+    cmd+=(--min-priority "$MIN_PRIORITY")
+  fi
+  if [[ -n "${MAX_PRIORITY:-}" ]]; then
+    cmd+=(--max-priority "$MAX_PRIORITY")
+  fi
+  if [[ "${INCLUDE_UNPRIORITIZED}" == "1" || "${INCLUDE_UNPRIORITIZED}" == "true" || "${INCLUDE_UNPRIORITIZED}" == "yes" ]]; then
+    cmd+=(--include-unprioritized)
+  fi
+  if [[ -z "${MIN_PRIORITY}" && -z "${MAX_PRIORITY:-}" && "${INCLUDE_UNPRIORITIZED}" != "1" && "${INCLUDE_UNPRIORITIZED}" != "true" && "${INCLUDE_UNPRIORITIZED}" != "yes" ]]; then
+    die "need MIN_PRIORITY and/or MAX_PRIORITY and/or INCLUDE_UNPRIORITIZED=1"
+  fi
+  if [[ -n "${MAX_MINUTES:-}" ]]; then
+    cmd+=(--max-minutes "$MAX_MINUTES")
+  fi
+  if [[ "${AUTO_CONTINUE:-1}" == "1" || "${AUTO_CONTINUE}" == "true" || "${AUTO_CONTINUE}" == "yes" ]]; then
+    cmd+=(--auto-continue)
+  fi
   info "exec: ${cmd[*]}"
+  info "STEAM_BASE=$STEAM_BASE HF_REPO=$HF_DATASET_REPO MIN_PRIORITY=$MIN_PRIORITY MAX_PRIORITY=${MAX_PRIORITY:-<none>} INCLUDE_UNPRIORITIZED=$INCLUDE_UNPRIORITIZED MAX_MINUTES=${MAX_MINUTES:-} AUTO_CONTINUE=${AUTO_CONTINUE:-} STEAM_WEBAPI_KEY=$([[ -n ${STEAM_WEBAPI_KEY:-} ]] && echo set || echo empty)"
   "${cmd[@]}"
 }
-
 
 install_systemd_unit() {
   info "writing systemd unit templates under $REPO_DIR/deploy/systemd/ (enable manually)"
   mkdir -p "$REPO_DIR/deploy/systemd"
-  local prio_line="--min-priority ${MIN_PRIORITY}"
-  if [[ -n "${MAX_PRIORITY:-}" ]]; then
-    prio_line="${prio_line} \\
-  --max-priority ${MAX_PRIORITY}"
-  fi
-  if [[ "${INCLUDE_UNPRIORITIZED:-1}" == "1" || "${INCLUDE_UNPRIORITIZED:-}" == "true" ]]; then
-    prio_line="${prio_line} \\
-  --include-unprioritized"
-  fi
   cat >"$REPO_DIR/deploy/systemd/steamreviews.service" <<EOF
 [Unit]
 Description=SteamReviewsLive crawl
@@ -438,9 +440,10 @@ ExecStart=${REPO_DIR}/.venv/bin/python -m pipeline.cli \\
   --base-path ${STEAM_BASE} \\
   --workspace remote \\
   --hf-repo ${HF_DATASET_REPO} \\
-  ${prio_line} \\
+  --min-priority ${MIN_PRIORITY} \\
+  --include-unprioritized \\
   --continue-from-checkpoint \\
-  --max-minutes ${MAX_MINUTES:-350}
+  --max-minutes ${MAX_MINUTES}
 Nice=10
 TimeoutStopSec=1800
 
@@ -459,7 +462,6 @@ Persistent=true
 WantedBy=timers.target
 EOF
   info "to enable: sudo cp $REPO_DIR/deploy/systemd/* /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now steamreviews.timer"
-  info "note: systemd oneshot is a single slice (no --auto-continue); prefer tmux+auto-continue for multi-day drains"
 }
 
 # -----------------------------------------------------------------------------
