@@ -345,23 +345,33 @@ PY
 }
 
 
-# Build pipeline priority + continue flags from deploy env
-pipeline_priority_args() {
-  local args=()
+
+# Append priority / budget flags for production crawl (mutates name passed as $1)
+append_pipeline_run_flags() {
+  local -n _flags=$1
+  local has_prio=0
   if [[ -n "${MIN_PRIORITY:-}" ]]; then
-    args+=(--min-priority "$MIN_PRIORITY")
+    _flags+=(--min-priority "$MIN_PRIORITY")
+    has_prio=1
   fi
   if [[ -n "${MAX_PRIORITY:-}" ]]; then
-    args+=(--max-priority "$MAX_PRIORITY")
+    _flags+=(--max-priority "$MAX_PRIORITY")
+    has_prio=1
   fi
   if [[ "${INCLUDE_UNPRIORITIZED:-1}" == "1" || "${INCLUDE_UNPRIORITIZED:-}" == "true" ]]; then
-    args+=(--include-unprioritized)
+    _flags+=(--include-unprioritized)
+    has_prio=1
   fi
-  # CLI requires at least one priority selector
-  if [[ ${#args[@]} -eq 0 ]]; then
+  if [[ "$has_prio" -eq 0 ]]; then
     die "set MIN_PRIORITY and/or MAX_PRIORITY and/or INCLUDE_UNPRIORITIZED=1"
   fi
-  printf '%s\n' "${args[@]}"
+  _flags+=(--continue-from-checkpoint)
+  if [[ -n "${MAX_MINUTES:-}" ]]; then
+    _flags+=(--max-minutes "$MAX_MINUTES")
+  fi
+  if [[ "${AUTO_CONTINUE:-1}" == "1" || "${AUTO_CONTINUE:-}" == "true" ]]; then
+    _flags+=(--auto-continue)
+  fi
 }
 
 run_smoke() {
@@ -386,21 +396,17 @@ run_crawl() {
   activate_venv
   export_env
   cd "$REPO_DIR"
-  local extra=()
-  mapfile -t extra < <(pipeline_priority_args)
-  extra+=(--continue-from-checkpoint)
-  if [[ -n "${MAX_MINUTES:-}" ]]; then
-    extra+=(--max-minutes "$MAX_MINUTES")
-  fi
-  if [[ "${AUTO_CONTINUE:-1}" == "1" || "${AUTO_CONTINUE:-}" == "true" ]]; then
-    extra+=(--auto-continue)
-  fi
-  python -m pipeline.cli \
-    --base-path "$STEAM_BASE" \
-    --workspace remote \
-    --hf-repo "$HF_DATASET_REPO" \
-    "${extra[@]}"
+  local cmd=(
+    python -m pipeline.cli
+    --base-path "$STEAM_BASE"
+    --workspace remote
+    --hf-repo "$HF_DATASET_REPO"
+  )
+  append_pipeline_run_flags cmd
+  info "exec: ${cmd[*]}"
+  "${cmd[@]}"
 }
+
 
 install_systemd_unit() {
   info "writing systemd unit templates under $REPO_DIR/deploy/systemd/ (enable manually)"
