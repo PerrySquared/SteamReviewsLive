@@ -29,7 +29,7 @@ GIT_URL="${GIT_URL:-skip}"
 RUN_USER="${RUN_USER:-${SUDO_USER:-${USER:-steamcrawl}}}"
 SMOKE_APPIDS="${SMOKE_APPIDS:-40,60,100}"
 SMOKE_UNTIL_DAYS="${SMOKE_UNTIL_DAYS:-30}"
-MIN_PRIORITY="${MIN_PRIORITY:-0.001}"
+MIN_PRIORITY="${MIN_PRIORITY:-0}"
 INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
 MAX_PRIORITY="${MAX_PRIORITY:-}"
 MAX_MINUTES="${MAX_MINUTES:-10080}"
@@ -60,7 +60,7 @@ load_env_file() {
     STEAM_BASE="${STEAM_BASE:-}"
     REPO_DIR="${REPO_DIR:-}"
     GIT_URL="${GIT_URL:-skip}"
-    MIN_PRIORITY="${MIN_PRIORITY:-0.001}"
+    MIN_PRIORITY="${MIN_PRIORITY:-0}"
     MAX_PRIORITY="${MAX_PRIORITY:-}"
     INCLUDE_UNPRIORITIZED="${INCLUDE_UNPRIORITIZED:-1}"
     MAX_MINUTES="${MAX_MINUTES:-10080}"
@@ -179,7 +179,7 @@ interactive_setup() {
 
   prompt_var MIN_PRIORITY \
     "Production --min-priority (float; empty if using only --include-unprioritized)" \
-    "${MIN_PRIORITY:-0.001}"
+    "${MIN_PRIORITY:-0}"
 
   prompt_var MAX_PRIORITY \
     "Production --max-priority inclusive (empty = CLI default when min is set)" \
