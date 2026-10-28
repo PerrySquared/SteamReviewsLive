@@ -120,6 +120,9 @@ prompt_var() {
       if [[ -n "$reply" ]]; then
         printf -v "$name" '%s' "$reply"
         break
+      elif [[ "$name" == "MAX_PRIORITY" ]]; then
+        printf -v "$name" '%s' ""
+        break
       fi
       echo "  (required)"
     done
