@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import aiohttp
+from gevent.timeout import Timeout as GeventTimeout
 from steam.client import SteamClient
 from steam.enums import EResult
 
@@ -214,7 +215,7 @@ class InfoFetcher:
                 last_exc = None
                 break
 
-            except Exception as exc:  # noqa: BLE001 - CM/timeouts surface as mixed types
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001 - gevent Timeout is BaseException
                 last_exc = exc
                 sleep_seconds = self.PICS_PRODUCT_INFO_BACKOFF**attempt
                 self._log(
@@ -634,6 +635,7 @@ def main(
             store = HfStore(args.hf_repo)
             InfoFetcher._log(f"HF auth mode: {store.auth_mode_hint()}")
             store.ensure_repo()
+            # Info only - checkpoint.json is a pipeline state; PICS does not use it
             store.pull_info_db(args.base_path, force=args.force_pull_info)
 
         result = InfoFetcher(args.base_path).update(
