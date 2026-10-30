@@ -32,7 +32,7 @@ class InfoFetcher:
     """Coordinate PICS, Store API, and info-database updates."""
 
     KEEP_TYPES: ClassVar[set[str]] = {"game", "dlc"}
-    BATCH: ClassVar[int] = 5000
+    BATCH: ClassVar[int] = 500
     BATCH_PAUSE: ClassVar[float] = 0.5
     CHECKPOINT: ClassVar[int] = 100_000
     STORE_DELAY: ClassVar[float] = 1.0
@@ -41,9 +41,9 @@ class InfoFetcher:
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
     USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
 
-    # PICS get_product_info can time out or drop on Steam CM blips; retry per chunk.
+    # get_product_info retries; gevent Timeout is BaseException
     PICS_PRODUCT_INFO_ATTEMPTS: ClassVar[int] = 5
-    PICS_PRODUCT_INFO_TIMEOUT: ClassVar[int] = 30  # seconds; steam default is 15
+    PICS_PRODUCT_INFO_TIMEOUT: ClassVar[int] = 60
     PICS_PRODUCT_INFO_BACKOFF: ClassVar[float] = 5.0
 
     def __init__(self, base_path: str | Path) -> None:
@@ -188,11 +188,12 @@ class InfoFetcher:
         return filtered_appids
 
     def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
-        """Fetch product info for ``ids`` with retries on timeout / disconnect."""
-        if ids:
-            self._log(f"  PICS request: {len(ids)} AppIDs range={min(ids)}-{max(ids)}")
-        else:
+        """Fetch product info for ``ids``; retry on timeout/disconnect with re-login."""
+        if not ids:
             self._log("  PICS request: 0 AppIDs")
+            return []
+
+        self._log(f"  PICS request: {len(ids)} AppIDs range={min(ids)}-{max(ids)}")
 
         info: dict = {}
         last_exc: BaseException | None = None
@@ -212,16 +213,23 @@ class InfoFetcher:
                     )
                     or {}
                 )
+
                 last_exc = None
                 break
 
             except (Exception, GeventTimeout) as exc:  # noqa: BLE001 - gevent Timeout is BaseException
                 last_exc = exc
-                sleep_seconds = self.PICS_PRODUCT_INFO_BACKOFF**attempt
+
                 self._log(
                     f"  PICS request failed attempt={attempt}/{self.PICS_PRODUCT_INFO_ATTEMPTS} "
-                    f"{type(exc).__name__}: {exc}; reconnect/backoff {sleep_seconds:.1f}s"
+                    f"{type(exc).__name__}: {exc}"
                 )
+
+                if attempt >= self.PICS_PRODUCT_INFO_ATTEMPTS:
+                    break
+
+                sleep_seconds = self.PICS_PRODUCT_INFO_BACKOFF**attempt
+                self._log(f"  reconnect/backoff {sleep_seconds:.1f}s before next attempt")
 
                 try:
                     client.logout()
@@ -244,15 +252,10 @@ class InfoFetcher:
         found: list[dict] = []
 
         for appid_str, data in (info.get("apps") or {}).items():
-            common = data.get("common") or {}
-            name = common.get("name")
-
-            if not name:
-                continue
-
-            app_type = str(common.get("type") or "unknown").lower()
-
-            if app_type not in self.KEEP_TYPES:
+            common = (data or {}).get("common") or {}
+            name = (common.get("name") or "").strip()
+            app_type = (common.get("type") or "").strip().lower()
+            if not name or app_type not in self.KEEP_TYPES:
                 continue
 
             found.append(
