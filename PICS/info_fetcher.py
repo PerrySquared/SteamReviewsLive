@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import random
 import sys
 import time
@@ -24,6 +25,7 @@ from steam.enums import EResult
 
 from db.info_models import App, InfoDatabase
 from PICS.release_schedule import should_refresh_release, should_verify_release_state
+from pipeline.hf_store import HfStore
 
 logger = logging.getLogger(__name__)
 
@@ -633,7 +635,11 @@ def main(
         if args.workspace == "remote":
             if not args.hf_repo:
                 raise ValueError("workspace='remote' requires --hf-repo user/dataset-name")
-            from pipeline.hf_store import HfStore
+
+            has_hf_token = bool(os.environ.get("HF_TOKEN"))
+            has_oidc = bool(os.environ.get("HF_OIDC_RESOURCE"))
+            if not has_hf_token and not has_oidc:
+                raise ValueError("workspace='remote' requires HF auth: set HF_TOKEN, or HF_OIDC_RESOURCE for GHA")
 
             store = HfStore(args.hf_repo)
             InfoFetcher._log(f"HF auth mode: {store.auth_mode_hint()}")

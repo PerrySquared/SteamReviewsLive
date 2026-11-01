@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -110,9 +111,20 @@ async def iterate_over_apps(
 
     max_minutes = capped
 
+    if not (os.environ.get("STEAM_WEBAPI_KEY") or "").strip():
+        logger.warning(
+            "STEAM_WEBAPI_KEY is unset; Steam reviews API will run without a publisher key "
+            "(lower rate limits might apply)"
+        )
+
     if workspace == "remote":
         if not hf_repo:
             raise ValueError("workspace='remote' requires hf_repo (CLI: --hf-repo user/dataset-name)")
+
+        has_hf_token = bool(os.environ.get("HF_TOKEN"))
+        has_oidc = bool(os.environ.get("HF_OIDC_RESOURCE"))
+        if not has_hf_token and not has_oidc:
+            raise ValueError("workspace='remote' requires HF auth: set HF_TOKEN, or HF_OIDC_RESOURCE for GHA")
 
         store = HfStore(hf_repo)
         logger.info("HF auth mode: %s", store.auth_mode_hint())
