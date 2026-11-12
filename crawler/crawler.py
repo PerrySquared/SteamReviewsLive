@@ -314,8 +314,10 @@ class ReviewsCrawler:
                     if wait_time == 0:
                         # no success field; body is {"response": {...}}
                         content_type = (response.headers.get("Content-Type") or "").lower()
+                        raw = await response.read()
+
                         if "json" not in content_type:
-                            text_snip = (await response.text())[:120]
+                            text_snip = raw[:120].decode("utf-8", errors="replace")
                             raise aiohttp.ContentTypeError(
                                 response.request_info,
                                 response.history,
@@ -324,8 +326,20 @@ class ReviewsCrawler:
                                     f"unexpected mimetype: {content_type!r} url={response.url!s} body={text_snip!r}"
                                 ),
                             )
+                        # Steam extremely rarely returns review JSON with invalid UTF-8
+                        # sequences in custom text fields. Replace bad bytes and parse.
+                        try:
+                            text = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            logger.warning(
+                                "utf-8 replace app_id=%s cursor=%s bytes=%d",
+                                app_id,
+                                cursor,
+                                len(raw),
+                            )
+                            text = raw.decode("utf-8", errors="replace")
 
-                        data = await response.json(content_type=None)
+                        data = json.loads(text)
                         payload = data.get("response")
                         if isinstance(payload, dict):
                             if attempt > 1:
