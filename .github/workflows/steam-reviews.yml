@@ -1,0 +1,553 @@
+# SteamReviewsLive — weekly remote scheduler (52-position year)
+#
+# Positions 1–51: PICS → high-priority (--clear-run) → one low cohort from edges.
+# Position 52:    PICS → unprioritized only (--clear-run).
+#
+# Budget stop (exit 2): dispatch mode=continue with --continue-from-checkpoint
+# (same filter, no PICS, no --clear-run). Rotation advances only after full drain.
+#
+# Bounds: PRIORITY_BRACKETS in tools/gha_rotation.py (high band + low_priority_edges[52]).
+
+name: Steam reviews (remote)
+
+on:
+  schedule:
+    - cron: "15 2 * * 3" # Wednesday 02:15 UTC (after default Steam blackout)
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        type: choice
+        options:
+          - scheduled
+          - force-high-and-cohort
+          - force-unprioritized
+          - continue
+        default: scheduled
+        required: true
+      stage:
+        description: "continue only: high | low | unprioritized"
+        required: false
+        default: ""
+      cohort:
+        description: "Low cohort week 1–51 (force-high-and-cohort or continue low)"
+        required: false
+        default: "1"
+      min_priority:
+        description: "continue: lower bound (empty if unused)"
+        required: false
+        default: ""
+      max_priority:
+        description: "continue: upper bound (empty if unused)"
+        required: false
+        default: ""
+      include_unprioritized:
+        description: "continue: NULL-priority queue"
+        type: boolean
+        default: false
+      run_pics:
+        description: "Run PICS once (forced off for continue)"
+        type: boolean
+        default: true
+      advance_on_success:
+        description: "Advance rotation after full success (scheduled always; force-* optional)"
+        type: boolean
+        default: false
+      max_job_minutes:
+        description: "Shared crawl wall-clock budget for this job (minutes)"
+        required: false
+        default: "300"
+
+permissions:
+  id-token: write
+  contents: read
+  actions: write
+
+concurrency:
+  group: steam-reviews-live
+  cancel-in-progress: false
+
+env:
+  HF_REPO: ${{ vars.HF_DATASET_REPO }}
+  HF_OIDC_RESOURCE: datasets/${{ vars.HF_DATASET_REPO }}
+  PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+  PYTHONUNBUFFERED: "1"
+  STEAM_WEBAPI_KEY: ${{ secrets.STEAM_WEBAPI_KEY }}
+  # HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate HF_DATASET_REPO
+        run: |
+          if [ -z "${{ env.HF_REPO }}" ]; then
+            echo "::error::Set repository variable HF_DATASET_REPO to user/dataset-name"
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install project
+        run: uv sync --frozen || uv sync
+
+      - name: Load priority brackets + rotation
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_STAGE: ${{ inputs.stage }}
+          INPUT_COHORT: ${{ inputs.cohort }}
+          INPUT_MIN: ${{ inputs.min_priority }}
+          INPUT_MAX: ${{ inputs.max_priority }}
+          INPUT_UNPRIO: ${{ inputs.include_unprioritized }}
+          INPUT_RUN_PICS: ${{ inputs.run_pics }}
+          INPUT_ADVANCE: ${{ inputs.advance_on_success }}
+          INPUT_MAX_JOB: ${{ inputs.max_job_minutes }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="${INPUT_MODE:-scheduled}"
+            STAGE_IN="${INPUT_STAGE:-}"
+            COHORT_OVERRIDE="${INPUT_COHORT:-1}"
+            CONT_MIN="${INPUT_MIN:-}"
+            CONT_MAX="${INPUT_MAX:-}"
+            CONT_UNPRIO="${INPUT_UNPRIO:-false}"
+            RUN_PICS="${INPUT_RUN_PICS:-true}"
+            ADVANCE="${INPUT_ADVANCE:-false}"
+            MAX_JOB="${INPUT_MAX_JOB:-300}"
+            if [ "$MODE" = "scheduled" ]; then ADVANCE="true"; fi
+            if [ "$MODE" = "continue" ]; then
+              RUN_PICS="false"
+              ADVANCE="true"
+            fi
+          else
+            MODE="scheduled"
+            STAGE_IN=""
+            COHORT_OVERRIDE=""
+            CONT_MIN=""
+            CONT_MAX=""
+            CONT_UNPRIO="false"
+            RUN_PICS="true"
+            ADVANCE="true"
+            MAX_JOB="300"
+          fi
+
+          POSITION=$(uv run python -c "from tools.gha_rotation import load_state; print(load_state('${HF_REPO}')['position'])")
+
+          export MODE POSITION COHORT_OVERRIDE STAGE_IN CONT_MIN CONT_MAX CONT_UNPRIO
+          uv run python <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          from tools.gha_rotation import cohort_bounds_from_edges, get_brackets
+
+          brackets = get_brackets()
+          mode = os.environ["MODE"]
+          position = int(os.environ["POSITION"])
+          cohort_override = os.environ.get("COHORT_OVERRIDE") or ""
+          stage_in = (os.environ.get("STAGE_IN") or "").strip().lower()
+          cont_min = os.environ.get("CONT_MIN") or ""
+          cont_max = os.environ.get("CONT_MAX") or ""
+
+          high = brackets["high_priority"]
+          edges = brackets.get("low_priority_edges")
+
+          def fmt(x):
+              return "" if x is None else str(x)
+
+          def require_high():
+              if high.get("min_priority") is None and high.get("max_priority") is None:
+                  print("::error::high_priority bounds are null — fill PRIORITY_BRACKETS in tools/gha_rotation.py", file=sys.stderr)
+                  sys.exit(1)
+
+          def require_edges():
+              try:
+                  cohort_bounds_from_edges(edges, 1)
+              except ValueError as e:
+                  print(f"::error::{e}", file=sys.stderr)
+                  sys.exit(1)
+
+          clear_run = "false"
+          continue_cp = "false"
+          do_high = do_low = do_unprio = "false"
+          hi_min = hi_max = low_min = low_max = ""
+          cohort_week = ""
+          due_pos = position
+          band = ""
+
+          if mode == "continue":
+              continue_cp = "true"
+              if stage_in == "high":
+                  band, do_high = "continue-high", "true"
+                  hi_min, hi_max = cont_min, cont_max
+              elif stage_in == "low":
+                  band, do_low = "continue-low", "true"
+                  low_min, low_max = cont_min, cont_max
+                  cohort_week = cohort_override
+                  due_pos = int(cohort_override) if cohort_override.isdigit() else position
+              elif stage_in == "unprioritized":
+                  band, do_unprio = "continue-unprioritized", "true"
+                  due_pos = 52
+              else:
+                  print("::error::continue requires stage=high|low|unprioritized", file=sys.stderr)
+                  sys.exit(1)
+          elif mode == "force-unprioritized":
+              band, do_unprio, clear_run, due_pos = "unprioritized", "true", "true", 52
+          elif mode == "force-high-and-cohort":
+              w = int(cohort_override or "0")
+              if not 1 <= w <= 51:
+                  print("::error::cohort must be 1..51", file=sys.stderr)
+                  sys.exit(1)
+              require_high()
+              require_edges()
+              lo, hi = cohort_bounds_from_edges(edges, w)
+              band = "normal"
+              do_high = do_low = "true"
+              clear_run = "true"
+              hi_min, hi_max = fmt(high.get("min_priority")), fmt(high.get("max_priority"))
+              low_min, low_max = str(lo), str(hi)
+              cohort_week = str(w)
+              due_pos = w
+          else:
+              if position == 52:
+                  band, do_unprio, clear_run, due_pos = "unprioritized", "true", "true", 52
+              elif 1 <= position <= 51:
+                  require_high()
+                  require_edges()
+                  lo, hi = cohort_bounds_from_edges(edges, position)
+                  band = "normal"
+                  do_high = do_low = "true"
+                  clear_run = "true"
+                  hi_min, hi_max = fmt(high.get("min_priority")), fmt(high.get("max_priority"))
+                  low_min, low_max = str(lo), str(hi)
+                  cohort_week = str(position)
+                  due_pos = position
+              else:
+                  print(f"::error::bad rotation position {position} (want 1..52)", file=sys.stderr)
+                  sys.exit(1)
+
+          def out(k, v):
+              print(f"{k}={v}")
+
+          out("position", position)
+          out("due_position", due_pos)
+          out("band", band)
+          out("do_high", do_high)
+          out("do_low", do_low)
+          out("do_unprio", do_unprio)
+          out("high_min", hi_min)
+          out("high_max", hi_max)
+          out("low_min", low_min)
+          out("low_max", low_max)
+          out("cohort_week", cohort_week)
+          out("clear_run_high", clear_run if do_high == "true" else "false")
+          out("continue_from_checkpoint", continue_cp)
+          out("config_version", brackets.get("version", 1))
+          PY
+
+          {
+            echo "mode=$MODE"
+            echo "run_pics=$RUN_PICS"
+            echo "advance=$ADVANCE"
+            echo "max_job_minutes=$MAX_JOB"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Summarize plan
+        run: |
+          {
+            echo "### Scheduler plan"
+            echo "- mode: ${{ steps.plan.outputs.mode }}"
+            echo "- durable position: ${{ steps.plan.outputs.position }}"
+            echo "- due position: ${{ steps.plan.outputs.due_position }}"
+            echo "- band: ${{ steps.plan.outputs.band }}"
+            echo "- do_high/low/unprio: ${{ steps.plan.outputs.do_high }}/${{ steps.plan.outputs.do_low }}/${{ steps.plan.outputs.do_unprio }}"
+            echo "- continue_from_checkpoint: ${{ steps.plan.outputs.continue_from_checkpoint }}"
+            echo "- high: ${{ steps.plan.outputs.high_min }}..${{ steps.plan.outputs.high_max }}"
+            echo "- low week ${{ steps.plan.outputs.cohort_week }}: ${{ steps.plan.outputs.low_min }}..${{ steps.plan.outputs.low_max }}"
+            echo "- max_job_minutes: ${{ steps.plan.outputs.max_job_minutes }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: PICS (info.db → Hub)
+        if: steps.plan.outputs.run_pics == 'true'
+        id: pics
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          uv run python -m PICS.info_fetcher \
+            --base-path "$GITHUB_WORKSPACE" \
+            --workspace remote \
+            --hf-repo "$HF_REPO"
+          END=$(date +%s)
+          ELAPSED=$(( (END - START) / 60 ))
+          if [ "$ELAPSED" -lt 1 ]; then ELAPSED=1; fi
+          echo "pics_minutes=$ELAPSED" >> "$GITHUB_OUTPUT"
+
+      - name: Crawl stages (shared budget)
+        id: crawl
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HF_REPO: ${{ env.HF_REPO }}
+        run: |
+          set -euo pipefail
+
+          PICS_MIN=0
+          if [ "${{ steps.plan.outputs.run_pics }}" = "true" ]; then
+            PICS_MIN="${{ steps.pics.outputs.pics_minutes }}"
+            PICS_MIN="${PICS_MIN:-1}"
+          fi
+
+          MAX_JOB="${{ steps.plan.outputs.max_job_minutes }}"
+          REMAIN=$(( MAX_JOB - PICS_MIN ))
+          if [ "$REMAIN" -lt 5 ]; then
+            echo "::error::insufficient crawl budget after PICS"
+            uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band budget_before_crawl
+            exit 1
+          fi
+
+          JOB_START=$(date +%s)
+          DEADLINE=$(( JOB_START + REMAIN * 60 ))
+          remaining_minutes() {
+            local left=$(( (DEADLINE - $(date +%s)) / 60 ))
+            if [ "$left" -lt 0 ]; then left=0; fi
+            echo "$left"
+          }
+
+          dispatch_continue() {
+            local stage="$1" min_p="$2" max_p="$3" unprio="$4" cohort="$5"
+            gh workflow run "Steam reviews (remote)" \
+              --ref "${{ github.ref_name }}" \
+              -f mode=continue \
+              -f stage="$stage" \
+              -f min_priority="$min_p" \
+              -f max_priority="$max_p" \
+              -f include_unprioritized="$unprio" \
+              -f cohort="$cohort" \
+              -f run_pics=false \
+              -f advance_on_success=true \
+              -f max_job_minutes="${{ steps.plan.outputs.max_job_minutes }}"
+            echo "Dispatched continue stage=$stage"
+          }
+
+          echo "pending_continue=" >> "$GITHUB_OUTPUT"
+          echo "stages_complete=false" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ steps.plan.outputs.do_unprio }}" = "true" ]; then
+            LEFT=$(remaining_minutes)
+            ARGS=(
+              --base-path "$GITHUB_WORKSPACE"
+              --workspace remote
+              --hf-repo "$HF_REPO"
+              --include-unprioritized
+              --max-minutes "$LEFT"
+              --pics-reserve-minutes 0
+              --log-level INFO
+            )
+            if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ]; then
+              ARGS+=(--continue-from-checkpoint)
+            else
+              ARGS+=(--clear-run)
+            fi
+            echo "Unprioritized stage max-minutes=$LEFT continue=${{ steps.plan.outputs.continue_from_checkpoint }}"
+            set +e
+            uv run python -m pipeline.cli "${ARGS[@]}"
+            CODE=$?
+            set -e
+            echo "unprioritized_exit=$CODE" >> "$GITHUB_OUTPUT"
+            echo "high_exit=" >> "$GITHUB_OUTPUT"
+            echo "low_exit=" >> "$GITHUB_OUTPUT"
+            if [ "$CODE" -eq 0 ]; then
+              echo "stages_complete=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$CODE" -eq 2 ]; then
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band unprioritized
+              dispatch_continue unprioritized "" "" true "52"
+              echo "pending_continue=unprioritized" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band unprioritized
+            exit "$CODE"
+          fi
+
+          if [ "${{ steps.plan.outputs.do_high }}" = "true" ]; then
+            LEFT=$(remaining_minutes)
+            ARGS=(
+              --base-path "$GITHUB_WORKSPACE"
+              --workspace remote
+              --hf-repo "$HF_REPO"
+              --max-minutes "$LEFT"
+              --pics-reserve-minutes 0
+              --log-level INFO
+            )
+            if [ -n "${{ steps.plan.outputs.high_min }}" ]; then
+              ARGS+=(--min-priority "${{ steps.plan.outputs.high_min }}")
+            fi
+            if [ -n "${{ steps.plan.outputs.high_max }}" ]; then
+              ARGS+=(--max-priority "${{ steps.plan.outputs.high_max }}")
+            fi
+            if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ]; then
+              ARGS+=(--continue-from-checkpoint)
+            elif [ "${{ steps.plan.outputs.clear_run_high }}" = "true" ]; then
+              ARGS+=(--clear-run)
+            fi
+            echo "High stage max-minutes=$LEFT"
+            set +e
+            uv run python -m pipeline.cli "${ARGS[@]}"
+            HIGH_CODE=$?
+            set -e
+            echo "high_exit=$HIGH_CODE" >> "$GITHUB_OUTPUT"
+            if [ "$HIGH_CODE" -eq 2 ]; then
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band high
+              dispatch_continue high \
+                "${{ steps.plan.outputs.high_min }}" \
+                "${{ steps.plan.outputs.high_max }}" \
+                false \
+                "${{ steps.plan.outputs.cohort_week }}"
+              echo "pending_continue=high" >> "$GITHUB_OUTPUT"
+              echo "low_exit=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$HIGH_CODE" -ne 0 ]; then
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band high
+              echo "low_exit=" >> "$GITHUB_OUTPUT"
+              exit "$HIGH_CODE"
+            fi
+          else
+            echo "high_exit=skipped" >> "$GITHUB_OUTPUT"
+          fi
+
+          # After high-only continuation drains, still run this position's low cohort.
+          if [ "${{ steps.plan.outputs.do_low }}" != "true" ] && [ "${{ steps.plan.outputs.band }}" = "continue-high" ]; then
+            eval "$(uv run python - <<'PY'
+          import json, os
+          from tools.gha_rotation import load_state, cohort_bounds_from_edges, get_brackets
+          pos = int(load_state(os.environ["HF_REPO"])["position"])
+          brackets = get_brackets()
+          if not 1 <= pos <= 51:
+              print("echo LOW_SKIP=1")
+              raise SystemExit(0)
+          lo, hi = cohort_bounds_from_edges(brackets["low_priority_edges"], pos)
+          print(f"echo LOW_MIN={lo}")
+          print(f"echo LOW_MAX={hi}")
+          print(f"echo LOW_WEEK={pos}")
+          print("echo LOW_SKIP=0")
+          PY
+            )"
+            if [ "${LOW_SKIP:-1}" = "0" ]; then
+              LEFT=$(remaining_minutes)
+              if [ "$LEFT" -lt 5 ]; then
+                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low_after_high_continue
+                dispatch_continue low "$LOW_MIN" "$LOW_MAX" false "$LOW_WEEK"
+                echo "pending_continue=low" >> "$GITHUB_OUTPUT"
+                echo "low_exit=deferred" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              set +e
+              uv run python -m pipeline.cli \
+                --base-path "$GITHUB_WORKSPACE" \
+                --workspace remote \
+                --hf-repo "$HF_REPO" \
+                --min-priority "$LOW_MIN" \
+                --max-priority "$LOW_MAX" \
+                --max-minutes "$LEFT" \
+                --pics-reserve-minutes 0 \
+                --log-level INFO
+              LOW_CODE=$?
+              set -e
+              echo "low_exit=$LOW_CODE" >> "$GITHUB_OUTPUT"
+              if [ "$LOW_CODE" -eq 0 ]; then
+                echo "stages_complete=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              if [ "$LOW_CODE" -eq 2 ]; then
+                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low
+                dispatch_continue low "$LOW_MIN" "$LOW_MAX" false "$LOW_WEEK"
+                echo "pending_continue=low" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band low
+              exit "$LOW_CODE"
+            fi
+          fi
+
+          if [ "${{ steps.plan.outputs.do_low }}" = "true" ]; then
+            LEFT=$(remaining_minutes)
+            if [ "$LEFT" -lt 5 ]; then
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low_skipped
+              dispatch_continue low \
+                "${{ steps.plan.outputs.low_min }}" \
+                "${{ steps.plan.outputs.low_max }}" \
+                false \
+                "${{ steps.plan.outputs.cohort_week }}"
+              echo "pending_continue=low" >> "$GITHUB_OUTPUT"
+              echo "low_exit=deferred" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            ARGS=(
+              --base-path "$GITHUB_WORKSPACE"
+              --workspace remote
+              --hf-repo "$HF_REPO"
+              --min-priority "${{ steps.plan.outputs.low_min }}"
+              --max-priority "${{ steps.plan.outputs.low_max }}"
+              --max-minutes "$LEFT"
+              --pics-reserve-minutes 0
+              --log-level INFO
+            )
+            if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ]; then
+              ARGS+=(--continue-from-checkpoint)
+            fi
+            echo "Low cohort week=${{ steps.plan.outputs.cohort_week }} max-minutes=$LEFT"
+            set +e
+            uv run python -m pipeline.cli "${ARGS[@]}"
+            LOW_CODE=$?
+            set -e
+            echo "low_exit=$LOW_CODE" >> "$GITHUB_OUTPUT"
+            if [ "$LOW_CODE" -eq 0 ]; then
+              echo "stages_complete=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$LOW_CODE" -eq 2 ]; then
+              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low
+              dispatch_continue low \
+                "${{ steps.plan.outputs.low_min }}" \
+                "${{ steps.plan.outputs.low_max }}" \
+                false \
+                "${{ steps.plan.outputs.cohort_week }}"
+              echo "pending_continue=low" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band low
+            exit "$LOW_CODE"
+          fi
+
+          echo "stages_complete=true" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Advance rotation on full success
+        if: success() && steps.crawl.outputs.stages_complete == 'true' && steps.plan.outputs.advance == 'true'
+        run: |
+          set -euo pipefail
+          uv run python tools/gha_rotation.py --repo "$HF_REPO" advance \
+            --band "${{ steps.plan.outputs.band }}" \
+            --config-version "${{ steps.plan.outputs.config_version }}"
+          echo "Rotation advanced."
+
+      - name: Job outcome
+        if: always()
+        run: |
+          {
+            echo "### Outcome"
+            echo "- stages_complete: ${{ steps.crawl.outputs.stages_complete }}"
+            echo "- pending_continue: ${{ steps.crawl.outputs.pending_continue }}"
+            echo "- high_exit: ${{ steps.crawl.outputs.high_exit }}"
+            echo "- low_exit: ${{ steps.crawl.outputs.low_exit }}"
+            echo "- unprioritized_exit: ${{ steps.crawl.outputs.unprioritized_exit }}"
+          } >> "$GITHUB_STEP_SUMMARY"
