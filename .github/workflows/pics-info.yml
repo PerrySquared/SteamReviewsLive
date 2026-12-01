@@ -1,0 +1,73 @@
+# PICS / info_fetcher - saturday every 2 weeks
+
+name: PICS info update
+
+on:
+  schedule:
+    # every saturday 06:00 UTC; job no-ops on odd ISO weeks -> every other saturday
+    - cron: "0 6 * * 6"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even on off-weeks"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: steam-reviews-pics
+  cancel-in-progress: false
+
+env:
+  HF_REPO: ${{ vars.HF_DATASET_REPO }}
+  HF_OIDC_RESOURCE: datasets/${{ vars.HF_DATASET_REPO }}
+  PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
+  PYTHONUNBUFFERED: "1"
+  STEAM_WEBAPI_KEY: ${{ secrets.STEAM_WEBAPI_KEY }}
+  # HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+jobs:
+  pics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate HF_DATASET_REPO
+        run: |
+          if [ -z "${{ env.HF_REPO }}" ]; then
+            echo "::error::Set repository variable HF_DATASET_REPO"
+            exit 1
+          fi
+
+      - name: Biweekly gate
+        if: github.event_name == 'schedule'
+        run: |
+          # ISO week number even → run; odd → skip (≈ every 2 weeks)
+          WEEK=$(date -u +%V)
+          WEEK_NUM=$((10#$WEEK))
+          echo "ISO week=$WEEK_NUM"
+          if [ $((WEEK_NUM % 2)) -ne 0 ]; then
+            echo "Off-week — skipping PICS"
+            echo "skip=true" >> "$GITHUB_ENV"
+          else
+            echo "skip=false" >> "$GITHUB_ENV"
+          fi
+
+      - uses: astral-sh/setup-uv@v4
+        if: github.event_name != 'schedule' || env.skip != 'true'
+        with:
+          enable-cache: true
+
+      - name: Install + PICS
+        if: github.event_name != 'schedule' || env.skip != 'true'
+        run: |
+          set -euo pipefail
+          uv sync --frozen || uv sync
+          uv run python -m PICS.info_fetcher \
+            --base-path "$GITHUB_WORKSPACE" \
+            --workspace remote \
+            --hf-repo "$HF_REPO"
