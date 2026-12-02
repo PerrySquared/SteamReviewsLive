@@ -171,17 +171,24 @@ class InfoDatabase:
                         name=name,
                         type=app_type,
                         release_state=release_state,
+                        priority=1.0 if release_state == "released" else None,
                         updated_at=now,
                     )
                 )
+
                 count += 1
                 continue
 
+            became_released = existing.release_state != "released" and release_state == "released"
             if existing.name != name or existing.type != app_type or existing.release_state != release_state:
                 existing.name = name
                 existing.type = app_type
                 existing.release_state = release_state
                 existing.updated_at = now
+
+                if became_released:
+                    existing.priority = 1.0
+
                 count += 1
 
         session.commit()

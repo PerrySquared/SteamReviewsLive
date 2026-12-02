@@ -162,3 +162,31 @@ def test_filter_pics_new_or_release_state_changed(tmp: Path) -> None:
     assert 2 not in need  # same state — schedule can pick up missing date later
     assert 9 in need  # new
     assert 3 not in need  # same state
+
+
+def test_upsert_prioritizes_newly_released_apps(tmp: Path) -> None:
+    info = tmp / "db" / "info" / "steam_apps_info.db"
+    with InfoDatabase(info) as database, database.session() as session:
+        session.add_all(
+            [
+                App(appid=1, name="Transition", type="game", release_state="prerelease", priority=0.25),
+                App(appid=2, name="Already released", type="game", release_state="released", priority=0.75),
+            ]
+        )
+        session.commit()
+
+        database.upsert_apps(
+            session,
+            [
+                {"appid": 1, "name": "Transition", "type": "game", "release_state": "released"},
+                {"appid": 2, "name": "Already released (renamed)", "type": "game", "release_state": "released"},
+                {"appid": 3, "name": "New release", "type": "game", "release_state": "released"},
+                {"appid": 4, "name": "Unreleased", "type": "game", "release_state": "prerelease"},
+            ],
+        )
+
+        session.expire_all()
+        assert session.get(App, 1).priority == 1.0
+        assert session.get(App, 2).priority == 0.75
+        assert session.get(App, 3).priority == 1.0
+        assert session.get(App, 4).priority is None

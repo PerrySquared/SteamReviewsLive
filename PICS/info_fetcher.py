@@ -282,7 +282,7 @@ class InfoFetcher:
     ) -> tuple[int, set[int]]:
         """Upsert PICS rows; return (upsert_count, appids needing Store from this PICS pass)."""
         total = 0
-        pics_new_or_state_changed: set[int] = set()
+        appids_new_or_release_state_changed: set[int] = set()
 
         n_batches = max(1, (len(ids) + self.BATCH - 1) // self.BATCH) if ids else 0
         if ids:
@@ -298,7 +298,7 @@ class InfoFetcher:
             )
 
             entries = self.probe_pics(client, chunk)
-            pics_new_or_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
+            appids_new_or_release_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
             total += database.upsert_apps(session, entries)
             done = min(i + self.BATCH, len(ids))
 
@@ -309,7 +309,7 @@ class InfoFetcher:
 
             time.sleep(self.BATCH_PAUSE)
 
-        return total, pics_new_or_state_changed
+        return total, appids_new_or_release_state_changed
 
     async def fetch_store_release_date(
         self,
