@@ -17,12 +17,20 @@ import sys
 import types
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar, cast
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from db.info_models import App, Meta
+from db.info_models import App, InfoDatabase, Meta
 from db.info_models import Model as InfoModel
+
+_T = TypeVar("_T")
+
+
+def _return_constant(value: _T, *args: object, **kwargs: object) -> _T:
+    _ = (args, kwargs)
+    return value
 
 
 class _FakeSteamClient:
@@ -32,14 +40,15 @@ class _FakeSteamClient:
     def logout(self):
         return None
 
-    def get_changes_since(self, *a, **k):
+    def get_changes_since(self, *_args, **_kwargs):
+        _ = (_args, _kwargs)
         return types.SimpleNamespace(
             app_changes=[],
             current_change_number=100,
             force_full_app_update=False,
         )
 
-    def get_product_info(self, apps=None, auto_access_tokens=False):
+    def get_product_info(self, **_):
         return {"apps": {}}
 
 
@@ -109,7 +118,8 @@ def test_interrupt_mid_id_scan_keeps_scanned_to(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     calls = {"n": 0}
 
-    def probe(session, database, client, ids, **kwargs):
+    def probe(session, database, _client, ids, **_kwargs):
+        _ = (_client, _kwargs)
         calls["n"] += 1
         # first chunk ok — write a fake app and let real commit path advance scanned_to
         if calls["n"] == 1:
@@ -117,12 +127,12 @@ def test_interrupt_mid_id_scan_keeps_scanned_to(tmp: Path) -> None:
                 session,
                 [{"appid": ids[0], "name": "G", "type": "game", "release_state": None}],
             )
-            return 1, {ids[0]}
+            return 1, {ids[0]}, 1
 
         raise RuntimeError("simulated kill mid-PICS scan")
 
     fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
-    fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
 
     # CHECKPOINT is 100_000 — use small ceiling via monkeypatch
     InfoFetcher.CHECKPOINT = 10
@@ -137,10 +147,150 @@ def test_interrupt_mid_id_scan_keeps_scanned_to(tmp: Path) -> None:
 
     cn, scanned = _read_meta(path)
     ok_apps = _count_apps(path)
-    # baseline changenumber set, first chunk committed scanned_to to 10
+    # First chunk committed scanned_to; the baseline changenumber must remain pending.
     assert scanned == 10, f"scanned_to={scanned}"
     assert ok_apps >= 1
-    assert cn > 0
+    assert cn == 0, f"baseline changenumber must wait for the full PICS scan, got {cn}"
+
+
+def test_force_full_app_update_scans_from_one_and_counts_pics_hits(tmp: Path) -> None:
+    _install_steam_stubs()
+    from PICS.info_fetcher import InfoFetcher
+
+    root = _base(tmp)
+    path = _info_db(root)
+    _seed_meta(path, changenumber=50, scanned_to=500)
+
+    fetcher = InfoFetcher(root)
+    seen_starts: list[int] = []
+
+    def probe(_session, _database, _client, ids, **_kwargs):
+        _ = (_session, _database, _client, _kwargs)
+        seen_starts.append(ids[0])
+        # Existing rows may be unchanged; raw PICS hits must still reset the empty streak.
+        return 0, set(), 1 if len(seen_starts) == 1 else 0
+
+    class _ForceFullClient:
+        def anonymous_login(self):
+            return 1
+
+        def logout(self):
+            return None
+
+        def get_changes_since(self, changenumber, **_kwargs):
+            _ = _kwargs
+            assert changenumber == 50
+            return types.SimpleNamespace(
+                app_changes=[],
+                current_change_number=99,
+                force_full_app_update=True,
+            )
+
+    import PICS.info_fetcher as ifetch
+
+    orig_client = ifetch.SteamClient
+    orig_checkpoint = InfoFetcher.CHECKPOINT
+    ifetch.SteamClient = _ForceFullClient  # type: ignore[misc,assignment]
+    InfoFetcher.CHECKPOINT = 10
+    fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
+
+    async def no_store(_appids, _database):
+        _ = (_appids, _database)
+        return 0
+
+    fetcher.update_release_dates = no_store  # type: ignore[method-assign]
+    try:
+        result = fetcher.update()
+    finally:
+        ifetch.SteamClient = orig_client  # type: ignore[misc]
+        InfoFetcher.CHECKPOINT = orig_checkpoint
+
+    assert seen_starts == [1, 11, 21], f"expected scan from 1 through two empty chunks, got {seen_starts}"
+    assert result["changenumber"] == 99
+
+
+def test_pics_hit_count_includes_non_game_app_records(tmp: Path) -> None:
+    _install_steam_stubs()
+    from PICS.info_fetcher import InfoFetcher
+
+    root = _base(tmp)
+    fetcher = InfoFetcher(root)
+
+    class _Client:
+        logged_on = True
+
+        def get_product_info(self, **_):
+            return {
+                "apps": {
+                    "1": {"common": {"name": "Game", "type": "game", "releasestate": "released"}},
+                    "2": {"common": {"name": "Tool", "type": "software"}},
+                }
+            }
+
+    from steam.client import SteamClient
+
+    with InfoDatabase(_info_db(root)) as database, database.session() as session:
+        changed, candidates, pics_apps_found = fetcher.probe_pics_and_upsert(
+            session,
+            database,
+            cast(SteamClient, _Client()),
+            [1, 2],
+        )
+
+    assert changed == 1
+    assert candidates == {1}
+    assert pics_apps_found == 2
+
+
+def test_interrupted_force_full_scan_keeps_old_changenumber(tmp: Path) -> None:
+    _install_steam_stubs()
+    from PICS.info_fetcher import InfoFetcher
+
+    root = _base(tmp)
+    path = _info_db(root)
+    _seed_meta(path, changenumber=50, scanned_to=500)
+
+    class _ForceFullClient:
+        def anonymous_login(self):
+            return 1
+
+        def logout(self):
+            return None
+
+        def get_changes_since(self, changenumber, **_kwargs):
+            _ = _kwargs
+            assert changenumber == 50
+            return types.SimpleNamespace(
+                app_changes=[],
+                current_change_number=99,
+                force_full_app_update=True,
+            )
+
+    import PICS.info_fetcher as ifetch
+
+    orig_client = ifetch.SteamClient
+    ifetch.SteamClient = _ForceFullClient  # type: ignore[misc,assignment]
+
+    fetcher = InfoFetcher(root)
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
+
+    def fail_probe(*_args, **_kwargs):
+        _ = (_args, _kwargs)
+        raise RuntimeError("simulated failure during forced PICS scan")
+
+    fetcher.probe_pics_and_upsert = fail_probe  # type: ignore[method-assign]
+    try:
+        try:
+            fetcher.update()
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as exc:
+            assert "forced PICS scan" in str(exc)
+    finally:
+        ifetch.SteamClient = orig_client  # type: ignore[misc]
+
+    cn, _ = _read_meta(path)
+    assert cn == 50, f"interrupted full scan must leave changenumber unchanged, got {cn}"
 
 
 def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
@@ -154,7 +304,8 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
 
     fetcher = InfoFetcher(root)
 
-    def probe(session, database, client, ids, **kwargs):
+    def probe(session, database, _client, ids, **_kwargs):
+        _ = (_client, ids, _kwargs)
         database.upsert_apps(
             session,
             [
@@ -166,13 +317,14 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
                 }
             ],
         )
-        return 1, {501}
+        return 1, {501}, 1
 
-    async def store_boom(appids, database):
+    async def store_boom(_appids, _database):
+        _ = (_appids, _database)
         raise RuntimeError("simulated kill between PICS and Store")
 
     fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
-    fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
     fetcher.update_release_dates = store_boom  # type: ignore[method-assign]
 
     # force changelist path with one changed id
@@ -183,7 +335,8 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
         def logout(self):
             return None
 
-        def get_changes_since(self, *a, **k):
+        def get_changes_since(self, *_args, **_kwargs):
+            _ = (_args, _kwargs)
             ch = types.SimpleNamespace(appid=501)
             return types.SimpleNamespace(
                 app_changes=[ch],
@@ -191,7 +344,7 @@ def test_interrupt_between_pics_and_store_keeps_apps(tmp: Path) -> None:
                 force_full_app_update=False,
             )
 
-        def get_product_info(self, apps=None, auto_access_tokens=False):
+        def get_product_info(self, **_):
             return {"apps": {}}
 
     import PICS.info_fetcher as ifetch
@@ -257,13 +410,15 @@ def test_interrupt_mid_store_keeps_earlier_dates(tmp: Path) -> None:
                 raise RuntimeError("simulated kill mid-Store")
         return len(seen)
 
-    fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
-    fetcher.probe_pics_and_upsert = lambda *a, **k: (0, set())  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
+    fetcher.probe_pics_and_upsert = lambda *args, **kwargs: _return_constant((0, set(), 0), *args, **kwargs)  # type: ignore[method-assign]
     fetcher.update_release_dates = store_partial  # type: ignore[method-assign]
     fetcher.get_appids_for_store_release_fetch = (  # type: ignore[method-assign]
-        lambda session, database, pics_new_or_state_changed, release_from=None: [1, 2, 3]
+        lambda *args, **kwargs: _return_constant([1, 2, 3], *args, **kwargs)
     )
-    fetcher.get_unreleased_appids_past_release_date = lambda session, database: []  # type: ignore[method-assign]
+    fetcher.get_unreleased_appids_past_release_date = (  # type: ignore[method-assign]
+        lambda *args, **kwargs: _return_constant([], *args, **kwargs)
+    )
 
     try:
         fetcher.update()
@@ -312,7 +467,8 @@ def test_interrupt_mid_pics_verify_keeps_store_dates(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     verify_calls = {"n": 0}
 
-    def probe(session, database, client, ids, **kwargs):
+    def probe(_session, _database, _client, _ids, **_kwargs):
+        _ = (_session, _database, _client, _ids, _kwargs)
         verify_calls["n"] += 1
         raise RuntimeError("simulated kill mid-PICS verify")
 
@@ -322,11 +478,11 @@ def test_interrupt_mid_pics_verify_keeps_store_dates(tmp: Path) -> None:
                 database.update_release_data(session, appid, False, "1 Jan, 2020")
         return len(appids)
 
-    fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
     fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
     fetcher.update_release_dates = store_ok  # type: ignore[method-assign]
     fetcher.get_appids_for_store_release_fetch = (  # type: ignore[method-assign]
-        lambda session, database, pics_new_or_state_changed, release_from=None: [7]
+        lambda *args, **kwargs: _return_constant([7], *args, **kwargs)
     )
     # real verify list would include 7; keep real method
 
@@ -361,18 +517,22 @@ def test_resume_after_mid_scan_continues_from_scanned_to(tmp: Path) -> None:
     fetcher = InfoFetcher(root)
     seen_first_ids: list[list[int]] = []
 
-    def probe(session, database, client, ids, **kwargs):
+    def probe(_session, _database, _client, ids, **_kwargs):
+        _ = (_session, _database, _client, _kwargs)
         seen_first_ids.append(list(ids))
-        return 0, set()
+        return 0, set(), 0
 
     fetcher.probe_pics_and_upsert = probe  # type: ignore[method-assign]
-    fetcher.login_anonymous = lambda client, max_attempts=5: True  # type: ignore[method-assign]
+    fetcher.login_anonymous = lambda *args, **kwargs: _return_constant(True, *args, **kwargs)  # type: ignore[method-assign]
 
-    async def no_store(appids, database):
+    async def no_store(_appids, _database):
+        _ = (_appids, _database)
         return 0
 
     fetcher.update_release_dates = no_store  # type: ignore[method-assign]
-    fetcher.get_unreleased_appids_past_release_date = lambda session, database: []  # type: ignore[method-assign]
+    fetcher.get_unreleased_appids_past_release_date = (  # type: ignore[method-assign]
+        lambda *args, **kwargs: _return_constant([], *args, **kwargs)
+    )
 
     InfoFetcher.CHECKPOINT = 10
     try:
