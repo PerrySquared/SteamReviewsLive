@@ -39,7 +39,7 @@ from pathlib import Path
 
 CYCLE_WEEKS = 50
 STAGES = ("high", "low", "coverage")
-STAGE_BUDGET_MINUTES = 320  # per stage job; job timeout is 360
+STAGE_BUDGET_MINUTES = 330  # per stage job; job timeout is 360
 MAX_LAUNCHES = 6  # per stage per week, including the first
 MAX_ARGV_CHARS = 120_000  # a single argv string is capped at ~128 KiB on Linux
 REPO_PROGRESS = "scheduler/progress.json"
