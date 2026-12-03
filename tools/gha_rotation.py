@@ -12,7 +12,8 @@ Stages (strictly in order, each its own CI job and its own time budget)
   low       cohort `week` of LOW_EDGES (inclusive edges)   once per cycle
   coverage  released apps with priority NULL/0 and appid % CYCLE_WEEKS == week-1
 
-State (one small file on the HF dataset): scheduler/progress.json
+State: scheduler/progress.json, committed to the repo's default branch through the GitHub
+  contents API (needs GH_TOKEN, GITHUB_REPOSITORY, DEFAULT_BRANCH and contents: write)
   {"year": 2026, "week": 48, "stages": {"high": "done", "low": "partial"}}
   A stage is absent (not started / retry fresh), "partial" (budget stop,
   resume from checkpoint) or "done". A new (year, week) resets everything.
@@ -21,18 +22,18 @@ Invoked as:  python -m tools.gha_rotation run-stage {high|low|coverage}
 Cron starts the workflow every Tuesday. A stage that stops on its time budget or fails
 re-dispatches the workflow (up to MAX_LAUNCHES launches per stage per week); the new run
 resumes the pending stage. Runs are idempotent for a given (year, week).
-Auth: HF_TOKEN or OIDC, resolved by huggingface_hub / the environment.
+Auth: HF_TOKEN or OIDC for the HF dataset (resolved by huggingface_hub); GH_TOKEN for GitHub.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -118,6 +119,7 @@ def cycle_week(today: date) -> int | None:
     if today < start:
         return None
     week = (today - start).days // 7 + 1
+
     return week if week <= CYCLE_WEEKS else None
 
 
@@ -126,55 +128,70 @@ def cohort_bounds(week: int) -> tuple[float, float]:
         raise ValueError(f"LOW_EDGES needs {CYCLE_WEEKS + 1} values, has {len(LOW_EDGES)}")
     if any(a >= b for a, b in zip(LOW_EDGES, LOW_EDGES[1:])):
         raise ValueError("LOW_EDGES must be strictly increasing")
+
     return LOW_EDGES[week - 1], LOW_EDGES[week]
 
 
 # ---------------------------------------------------------------------------
-# HF-backed progress state
+# progress state: a JSON file committed to the repo's default branch
 # ---------------------------------------------------------------------------
-def _download(repo_id: str, path: str) -> Path | None:
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import EntryNotFoundError
+def _gh_api(endpoint: str, *, method: str = "GET", payload: dict | None = None) -> subprocess.CompletedProcess:
+    cmd = ["gh", "api", "-X", method, endpoint]
+    if payload is not None:
+        cmd += ["--input", "-"]
 
-    try:
-        return Path(hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=path))
-    except EntryNotFoundError:
-        return None
-
-
-def _upload(repo_id: str, path_in_repo: str, text: str, message: str) -> None:
-    from huggingface_hub import HfApi
-
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as tmp:
-        tmp.write(text)
-        tmp_path = tmp.name
-
-    try:
-        HfApi().upload_file(
-            path_or_fileobj=tmp_path,
-            path_in_repo=path_in_repo,
-            repo_id=repo_id,
-            repo_type="dataset",
-            commit_message=message,
-        )
-
-    finally:
-        Path(tmp_path).unlink(missing_ok=True)
+    return subprocess.run(
+        cmd, input=json.dumps(payload) if payload is not None else None, capture_output=True, text=True, check=False
+    )
 
 
-def load_progress(repo: str, year: int, week: int) -> dict:
-    path = _download(repo, REPO_PROGRESS)
-    if path is not None:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("year") == year and data.get("week") == week:
-            data.setdefault("stages", {})
-            return data
+def _contents_endpoint() -> str:
+    return f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/{REPO_PROGRESS}"
+
+
+def _branch() -> str:
+    return os.environ.get("DEFAULT_BRANCH") or os.environ["GITHUB_REF_NAME"]
+
+
+def _read_state_file() -> tuple[dict | None, str | None]:
+    """(content, blob sha) of the state file on the default branch, or (None, None) if absent."""
+    result = _gh_api(f"{_contents_endpoint()}?ref={_branch()}")
+    if result.returncode != 0:
+        if "404" in result.stderr or "Not Found" in result.stderr:
+            return None, None
+        raise RuntimeError(f"reading {REPO_PROGRESS} failed: {result.stderr.strip()}")
+    obj = json.loads(result.stdout)
+
+    return json.loads(base64.b64decode(obj["content"]).decode("utf-8")), obj["sha"]
+
+
+def _write_state_file(progress: dict, message: str) -> None:
+    body = json.dumps(progress, indent=2) + "\n"
+    for attempt in range(3):
+        _, sha = _read_state_file()
+        payload = {"message": message, "branch": _branch(), "content": base64.b64encode(body.encode()).decode()}
+        if sha:
+            payload["sha"] = sha
+
+        result = _gh_api(_contents_endpoint(), method="PUT", payload=payload)
+        if result.returncode == 0:
+            return
+
+        if attempt == 2 or "409" not in result.stderr:
+            raise RuntimeError(f"writing {REPO_PROGRESS} failed: {result.stderr.strip()}")
+
+
+def load_progress(year: int, week: int) -> dict:
+    data, _ = _read_state_file()
+    if data is not None and data.get("year") == year and data.get("week") == week:
+        data.setdefault("stages", {})
+        return data
+
     return {"year": year, "week": week, "stages": {}}
 
 
-def save_progress(repo: str, progress: dict, message: str) -> None:
-    progress = {**progress, "updated_at": datetime.now(UTC).isoformat()}
-    _upload(repo, REPO_PROGRESS, json.dumps(progress, indent=2) + "\n", message)
+def save_progress(progress: dict, message: str) -> None:
+    _write_state_file({**progress, "updated_at": datetime.now(UTC).isoformat()}, message)
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +298,7 @@ def run_stage(repo: str, stage: str, *, today: date, base_path: Path) -> int:
 
         return 0
 
-    progress = load_progress(repo, today.year, week)
+    progress = load_progress(today.year, week)
     status = progress["stages"].get(stage)
     tag = f"{today.year} week {week}/{CYCLE_WEEKS} [{stage}]"
 
@@ -299,7 +316,7 @@ def run_stage(repo: str, stage: str, *, today: date, base_path: Path) -> int:
         appids = coverage_due(list_released_zero_null_appids(ensure_info_db(repo, base_path)), week)
         if not appids:
             progress["stages"][stage] = "done"
-            save_progress(repo, progress, f"scheduler: {tag} done (no apps due)")
+            save_progress(progress, f"scheduler: {tag} done (no apps due)")
             _summary(f"{tag}: no apps due")
 
             return 0
@@ -315,7 +332,7 @@ def run_stage(repo: str, stage: str, *, today: date, base_path: Path) -> int:
 
     if code == 0:
         progress["stages"][stage] = "done"
-        save_progress(repo, progress, f"scheduler: {tag} done")
+        save_progress(progress, f"scheduler: {tag} done")
         _summary(f"{tag}: done")
 
         return 0
@@ -325,7 +342,7 @@ def run_stage(repo: str, stage: str, *, today: date, base_path: Path) -> int:
         outcome = "budget stop"
     else:
         outcome = f"pipeline failed with exit {code}"
-    save_progress(repo, progress, f"scheduler: {tag} {outcome}")
+    save_progress(progress, f"scheduler: {tag} {outcome}")
     if launches[stage] < MAX_LAUNCHES:
         request_rerun()
         _summary(f"{tag}: {outcome}; continuation requested ({launches[stage]}/{MAX_LAUNCHES})")
