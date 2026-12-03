@@ -189,11 +189,11 @@ class InfoFetcher:
 
         return filtered_appids
 
-    def probe_pics(self, client: SteamClient, ids: list[int]) -> list[dict]:
-        """Fetch product info for ``ids``; retry on timeout/disconnect with re-login."""
+    def probe_pics(self, client: SteamClient, ids: list[int]) -> tuple[list[dict], int]:
+        """Fetch product info and return kept entries plus the number of PICS app records."""
         if not ids:
             self._log("  PICS request: 0 AppIDs")
-            return []
+            return [], 0
 
         self._log(f"  PICS request: {len(ids)} AppIDs range={min(ids)}-{max(ids)}")
 
@@ -251,9 +251,10 @@ class InfoFetcher:
             raise last_exc
 
         self._log("  PICS response received")
+        apps = info.get("apps") or {}
         found: list[dict] = []
 
-        for appid_str, data in (info.get("apps") or {}).items():
+        for appid_str, data in apps.items():
             common = (data or {}).get("common") or {}
             name = (common.get("name") or "").strip()
             app_type = (common.get("type") or "").strip().lower()
@@ -269,7 +270,7 @@ class InfoFetcher:
                 }
             )
 
-        return found
+        return found, len(apps)
 
     def probe_pics_and_upsert(
         self,
@@ -279,9 +280,10 @@ class InfoFetcher:
         ids: list[int],
         *,
         phase: str = "pics",
-    ) -> tuple[int, set[int]]:
-        """Upsert PICS rows; return (upsert_count, appids needing Store from this PICS pass)."""
-        total = 0
+    ) -> tuple[int, set[int], int]:
+        """Return changed-row count, Store candidates, and raw PICS app-record count."""
+        changed_rows_total = 0
+        pics_apps_found = 0
         appids_new_or_release_state_changed: set[int] = set()
 
         n_batches = max(1, (len(ids) + self.BATCH - 1) // self.BATCH) if ids else 0
@@ -297,19 +299,25 @@ class InfoFetcher:
                 f"(progress {i}/{len(ids)})"
             )
 
-            entries = self.probe_pics(client, chunk)
+            entries, batch_pics_apps_found = self.probe_pics(client, chunk)
             appids_new_or_release_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
-            total += database.upsert_apps(session, entries)
+
+            changed_count = database.upsert_apps(session, entries)
+
+            changed_rows_total += changed_count
+            pics_apps_found += batch_pics_apps_found
+
             done = min(i + self.BATCH, len(ids))
 
             self._log(
                 f"  PICS phase={phase} batch {batch_i}/{n_batches} done: "
-                f"{done}/{len(ids)} IDs, {len(entries)} game/dlc upserted"
+                f"{done}/{len(ids)} IDs, {batch_pics_apps_found} PICS apps found, "
+                f"{len(entries)} game/dlc entries, {changed_count} rows changed"
             )
 
             time.sleep(self.BATCH_PAUSE)
 
-        return total, appids_new_or_release_state_changed
+        return changed_rows_total, appids_new_or_release_state_changed, pics_apps_found
 
     async def fetch_store_release_date(
         self,
@@ -424,6 +432,9 @@ class InfoFetcher:
         try:
             with database.session() as session:
                 meta = database.get_meta(session)
+                pending_changenumber: int
+                force_full_app_update = False
+
                 if meta.changenumber:
                     changes = client.get_changes_since(
                         meta.changenumber,
@@ -432,52 +443,61 @@ class InfoFetcher:
                     )
 
                     changed_ids = [change.appid for change in (changes.app_changes or [])]
+                    pending_changenumber = changes.current_change_number
+                    force_full_app_update = bool(getattr(changes, "force_full_app_update", False))
 
-                    if getattr(changes, "force_full_app_update", False):
+                    if force_full_app_update:
                         self._log(
-                            "warning: changenumber too old, PICS demands a full update — re-run with scan_to to rebuild"
+                            "Warning: changenumber too old, PICS demands a full update; "
+                            "starting an automatic PICS ID scan from 1"
                         )
 
                     self._log(f"incremental: {len(changed_ids)} changed apps since changenumber {meta.changenumber}")
 
-                    # changelist only - schedule-due Store + PICS verify run after
-                    probe_ids = list(dict.fromkeys(changed_ids))
-                    if probe_ids:
-                        n, from_pics_filtered = self.probe_pics_and_upsert(
-                            session, database, client, probe_ids, phase="incremental"
-                        )
-                        upserted += n
-                        pics_new_or_state_changed |= from_pics_filtered
-
-                    meta.changenumber = changes.current_change_number
-
-                    session.commit()
+                    if not force_full_app_update:
+                        # changelist only - schedule-due Store + PICS verify run after
+                        probe_ids = list(dict.fromkeys(changed_ids))
+                        if probe_ids:
+                            n, from_pics_filtered, _ = self.probe_pics_and_upsert(
+                                session, database, client, probe_ids, phase="incremental"
+                            )
+                            upserted += n
+                            pics_new_or_state_changed |= from_pics_filtered
 
                 else:
-                    baseline = client.get_changes_since(
+                    changes = client.get_changes_since(
                         1,
                         app_changes=True,
                         package_changes=False,
-                    ).current_change_number
-                    meta.changenumber = baseline
-                    session.commit()
-                    self._log(f"baseline changenumber set to {baseline}")
+                    )
+                    pending_changenumber = changes.current_change_number
+                    force_full_app_update = bool(getattr(changes, "force_full_app_update", False))
+                    self._log(f"baseline changenumber observed at {pending_changenumber}")
 
                     # no schedule PICS on baseline - Store + verify handle dates/state
 
-                if scan_to is not None and str(scan_to) not in ("0", ""):
-                    auto = str(scan_to).lower() == "auto"
-                    ceiling = 100_000_000 if auto else int(scan_to)
-                    start = scan_from if scan_from is not None else int(meta.scanned_to) + 1
+                effective_scan_to = "auto" if force_full_app_update else scan_to
+                effective_scan_from = 1 if force_full_app_update else scan_from
+
+                if force_full_app_update:
+                    self._log("PICS full scan supersedes the incomplete changelist")
+
+                if effective_scan_to is not None and str(effective_scan_to) not in ("0", ""):
+                    auto = str(effective_scan_to).lower() == "auto"
+                    ceiling = 100_000_000 if auto else int(effective_scan_to)
+                    start = effective_scan_from if effective_scan_from is not None else int(meta.scanned_to) + 1
+
                     self._log(f"scanning ids from {start}" + (" until they run out" if auto else f" to {ceiling}"))
+
                     empty_streak = 0
+                    auto_exhausted = False
 
                     for chunk_start in range(start, ceiling + 1, self.CHECKPOINT):
                         chunk_end = min(chunk_start + self.CHECKPOINT - 1, ceiling)
 
                         ids = list(range(chunk_start, chunk_end + 1))
 
-                        count, from_pics_filtered = self.probe_pics_and_upsert(
+                        count, from_pics_filtered, pics_apps_found = self.probe_pics_and_upsert(
                             session, database, client, ids, phase="id-scan"
                         )
                         upserted += count
@@ -487,13 +507,29 @@ class InfoFetcher:
 
                         session.commit()
 
-                        self._log(f"checkpoint: scanned to {chunk_end} ({count} PICS rows changed)")
+                        self._log(
+                            f"checkpoint: scanned to {chunk_end} "
+                            f"({pics_apps_found} PICS apps found, {count} rows changed)"
+                        )
 
                         if auto:
-                            empty_streak = empty_streak + 1 if count == 0 else 0
+                            empty_streak = empty_streak + 1 if pics_apps_found == 0 else 0
                             if empty_streak >= 2:
                                 self._log("id space exhausted, stopping scan")
+                                auto_exhausted = True
                                 break
+
+                    if auto and not auto_exhausted:
+                        raise RuntimeError(
+                            f"automatic PICS scan reached safety ceiling {ceiling} "
+                            "without finding two consecutive empty checkpoints"
+                        )
+
+                # the changenumber is a checkpoint for the completed PICS work.
+                # leave it unchanged if any incremental/full-scan probe above fails.
+                meta.changenumber = pending_changenumber
+
+                session.commit()
 
                 games = database.count_apps(session, "game")
                 dlcs = database.count_apps(session, "dlc")
@@ -518,7 +554,7 @@ class InfoFetcher:
                     f"(scope={release_scope}, pics_new_or_state_changed={len(pics_new_or_state_changed)})"
                 )
 
-                changenumber = meta.changenumber
+                changenumber = pending_changenumber
                 scanned_to = meta.scanned_to
 
             # Store is HTTP-only; reuse the same logged-in client for post-Store PICS verify
@@ -530,7 +566,7 @@ class InfoFetcher:
                 if verify_ids:
                     self._log(f"pics state verify: {len(verify_ids)} unreleased apps with due date / not coming soon")
 
-                    n, _ = self.probe_pics_and_upsert(session, database, client, verify_ids, phase="state-verify")
+                    n, _, _ = self.probe_pics_and_upsert(session, database, client, verify_ids, phase="state-verify")
                     upserted += n
 
                     session.commit()
