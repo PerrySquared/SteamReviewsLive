@@ -26,6 +26,7 @@ from steam.enums import EResult
 from db.info_models import App, InfoDatabase
 from PICS.release_schedule import should_refresh_release, should_verify_release_state
 from pipeline.hf_store import HfStore
+from runlog.config import setup_logging
 
 logger = logging.getLogger(__name__)
 
@@ -665,6 +666,7 @@ def main(
     )
 
     args = parser.parse_args(argv)
+    setup_logging()
 
     try:
         store = None
