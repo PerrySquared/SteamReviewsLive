@@ -1,17 +1,11 @@
-# PICS / info_fetcher - saturday every 2 weeks
+# PICS / info_fetcher - every 14 days (Saturday), independent of the crawl calendar
 
 name: PICS info update
 
 on:
   schedule:
-    # every saturday 06:00 UTC; job no-ops on odd ISO weeks -> every other saturday
-    - cron: "0 6 * * 6"
+    - cron: "0 6 * * 6" # every Saturday 06:00 UTC; the gate below keeps every other one
   workflow_dispatch:
-    inputs:
-      force:
-        description: "Run even on off-weeks"
-        type: boolean
-        default: true
 
 permissions:
   id-token: write
@@ -38,32 +32,32 @@ jobs:
 
       - name: Validate HF_DATASET_REPO
         run: |
-          if [ -z "${{ env.HF_REPO }}" ]; then
+          if [ -z "$HF_REPO" ]; then
             echo "::error::Set repository variable HF_DATASET_REPO"
             exit 1
           fi
 
-      - name: Biweekly gate
-        if: github.event_name == 'schedule'
+      # Every 14 days, counted in days since the epoch. Saturdays alternate between
+      # epoch-day % 14 == 2 and == 9; this gate runs on 9 (e.g. 2026-12-26).
+      - name: Fortnightly gate
+        id: gate
         run: |
-          # ISO week number even → run; odd → skip (≈ every 2 weeks)
-          WEEK=$(date -u +%V)
-          WEEK_NUM=$((10#$WEEK))
-          echo "ISO week=$WEEK_NUM"
-          if [ $((WEEK_NUM % 2)) -ne 0 ]; then
-            echo "Off-week — skipping PICS"
-            echo "skip=true" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ $(( $(date -u +%s) / 86400 % 14 )) -eq 9 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
           else
-            echo "skip=false" >> "$GITHUB_ENV"
+            echo "Off-week, skipping PICS"
+            echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: astral-sh/setup-uv@v4
-        if: github.event_name != 'schedule' || env.skip != 'true'
+        if: steps.gate.outputs.run == 'true'
         with:
           enable-cache: true
 
       - name: Install + PICS
-        if: github.event_name != 'schedule' || env.skip != 'true'
+        if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
           uv sync --frozen || uv sync

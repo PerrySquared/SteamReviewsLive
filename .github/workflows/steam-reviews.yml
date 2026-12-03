@@ -1,62 +1,26 @@
-# SteamReviewsLive - weekly three-queue crawl
+# SteamReviewsLive - hands-off weekly crawl
 #
-# Sequential stages each week (shared budget):
-#   1. High:  priority >= high_min          (every week)
-#   2. Low:   fixed cohort from edges      (week_index 1..CYCLE_WEEKS)
-#   3. Coverage: released priority NULL/0  (stable slot + rest after success)
+# Cron starts a run every Tuesday 02:15 UTC. tools/gha_rotation.py derives the
+# crawl week from the date (week 1 = first Tuesday of the year, weeks 1..50, then
+# rest until the next first Tuesday) and keeps per-stage progress in
+# scheduler/progress.json on the HF dataset.
 #
-# budget stop (exit 2) -> mode=continue for the interrupted stage
-# week advances only after all three stages succeed
-# PICS: separate workflow (Saturday every 2 weeks)
+# Stages run in order high -> low -> coverage, each as its own job with its own
+# time budget. A stage that stops on its budget or fails dispatches this workflow
+# again (bounded by MAX_LAUNCHES); the new run resumes where the week stopped.
+# PICS: separate workflow (every 14 days, Saturday).
 
 name: Steam reviews (remote)
 
 on:
   schedule:
-    - cron: "15 2 * * 3" # wednesday 02:15 UTC
-
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: "Execution mode"
-        type: choice
-        options:
-          - scheduled
-          - force-week
-          - continue
-        default: scheduled
-        required: true
-      stage:
-        description: "continue: high | low | coverage"
-        required: false
-        default: ""
-      week:
-        description: "force-week / continue low|coverage: week_index 1..CYCLE_WEEKS"
-        required: false
-        default: "1"
-      min_priority:
-        description: "continue high/low: min bound"
-        required: false
-        default: ""
-      max_priority:
-        description: "continue high/low: max bound"
-        required: false
-        default: ""
-      coverage_appids:
-        description: "continue coverage: comma-separated appids"
-        required: false
-        default: ""
-      advance_on_success:
-        type: boolean
-        default: false
-      max_job_minutes:
-        required: false
-        default: "300"
+    - cron: "15 2 * * 2" # Tuesday 02:15 UTC
+  workflow_dispatch: # no inputs; used by a run to continue itself
 
 permissions:
   id-token: write
   contents: read
-  actions: write
+  actions: write # lets a run dispatch its own continuation
 
 concurrency:
   group: steam-reviews-live
@@ -71,16 +35,34 @@ env:
   # HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      today: ${{ steps.date.outputs.today }}
+    steps:
+      # One date shared by all stages of the run.
+      - id: date
+        run: echo "today=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
   crawl:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 360
-
+    strategy:
+      max-parallel: 1 # sequential; the script also refuses to run a stage before its predecessor is done
+      fail-fast: true
+      matrix:
+        stage: [high, low, coverage]
+    env:
+      CRAWL_DATE: ${{ needs.plan.outputs.today }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Validate HF_DATASET_REPO
         run: |
-          if [ -z "${{ env.HF_REPO }}" ]; then
+          if [ -z "$HF_REPO" ]; then
             echo "::error::Set repository variable HF_DATASET_REPO"
             exit 1
           fi
@@ -91,386 +73,5 @@ jobs:
 
       - run: uv sync --frozen || uv sync
 
-      - name: Plan week
-        id: plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_MODE: ${{ inputs.mode }}
-          INPUT_STAGE: ${{ inputs.stage }}
-          INPUT_WEEK: ${{ inputs.week }}
-          INPUT_MIN: ${{ inputs.min_priority }}
-          INPUT_MAX: ${{ inputs.max_priority }}
-          INPUT_COV: ${{ inputs.coverage_appids }}
-          INPUT_ADVANCE: ${{ inputs.advance_on_success }}
-          INPUT_MAX_JOB: ${{ inputs.max_job_minutes }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            MODE="${INPUT_MODE:-scheduled}"
-            STAGE_IN="${INPUT_STAGE:-}"
-            WEEK_OVERRIDE="${INPUT_WEEK:-}"
-            CONT_MIN="${INPUT_MIN:-}"
-            CONT_MAX="${INPUT_MAX:-}"
-            CONT_COV="${INPUT_COV:-}"
-            ADVANCE="${INPUT_ADVANCE:-false}"
-            MAX_JOB="${INPUT_MAX_JOB:-300}"
-            if [ "$MODE" = "scheduled" ] || [ "$MODE" = "continue" ]; then ADVANCE="true"; fi
-          else
-            MODE="scheduled"
-            STAGE_IN=""
-            WEEK_OVERRIDE=""
-            CONT_MIN=""
-            CONT_MAX=""
-            CONT_COV=""
-            ADVANCE="true"
-            MAX_JOB="300"
-          fi
-
-          STATE_JSON=$(uv run python -c "from tools.gha_rotation import load_state; import json; print(json.dumps(load_state('${HF_REPO}')))")
-          WEEK=$(uv run python -c "import json,os; print(json.loads(os.environ['STATE_JSON'])['week_index'])")
-          export STATE_JSON MODE STAGE_IN WEEK WEEK_OVERRIDE CONT_MIN CONT_MAX CONT_COV
-
-          uv run python <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os, sys
-          from tools.gha_rotation import get_brackets, cohort_bounds_from_edges, cycle_weeks
-
-          brackets = get_brackets()
-          mode = os.environ["MODE"]
-          stage_in = (os.environ.get("STAGE_IN") or "").strip().lower()
-          week = int(os.environ["WEEK"])
-          week_override = (os.environ.get("WEEK_OVERRIDE") or "").strip()
-          cont_min = os.environ.get("CONT_MIN") or ""
-          cont_max = os.environ.get("CONT_MAX") or ""
-          cont_cov = os.environ.get("CONT_COV") or ""
-          cw = cycle_weeks()
-          high = brackets["high_priority"]
-          edges = brackets.get("low_priority_edges")
-
-          def fmt(x):
-              return "" if x is None else str(x)
-
-          def require_high():
-              if high.get("min_priority") is None:
-                  print("::error::high_priority.min_priority is null — fill PRIORITY_BRACKETS", file=sys.stderr)
-                  sys.exit(1)
-
-          def require_edges():
-              try:
-                  cohort_bounds_from_edges(edges, 1)
-              except ValueError as e:
-                  print(f"::error::{e}", file=sys.stderr)
-                  sys.exit(1)
-
-          do_high = do_low = do_cov = "false"
-          continue_cp = "false"
-          clear_high = "false"
-          hi_min = hi_max = low_min = low_max = ""
-          cov_appids = ""
-          band = ""
-
-          if mode == "continue":
-              continue_cp = "true"
-              if stage_in == "high":
-                  band, do_high = "continue-high", "true"
-                  hi_min, hi_max = cont_min, cont_max
-              elif stage_in == "low":
-                  band, do_low = "continue-low", "true"
-                  low_min, low_max = cont_min, cont_max
-                  if week_override.isdigit():
-                      week = int(week_override)
-              elif stage_in == "coverage":
-                  band, do_cov = "continue-coverage", "true"
-                  cov_appids = cont_cov
-                  if week_override.isdigit():
-                      week = int(week_override)
-              else:
-                  print("::error::continue requires stage=high|low|coverage", file=sys.stderr)
-                  sys.exit(1)
-          elif mode == "force-week":
-              if not week_override.isdigit() or not (1 <= int(week_override) <= cw):
-                  print(f"::error::force-week needs week 1..{cw}", file=sys.stderr)
-                  sys.exit(1)
-              week = int(week_override)
-              require_high()
-              require_edges()
-              lo, hi = cohort_bounds_from_edges(edges, week)
-              band = "force-week"
-              do_high = do_low = do_cov = "true"
-              clear_high = "true"
-              hi_min, hi_max = fmt(high.get("min_priority")), fmt(high.get("max_priority"))
-              low_min, low_max = str(lo), str(hi)
-          else:
-              require_high()
-              require_edges()
-              lo, hi = cohort_bounds_from_edges(edges, week)
-              band = "scheduled"
-              do_high = do_low = do_cov = "true"
-              clear_high = "true"
-              hi_min, hi_max = fmt(high.get("min_priority")), fmt(high.get("max_priority"))
-              low_min, low_max = str(lo), str(hi)
-
-          def out(k, v):
-              print(f"{k}={v}")
-
-          out("week_index", week)
-          out("cycle_weeks", cw)
-          out("band", band)
-          out("do_high", do_high)
-          out("do_low", do_low)
-          out("do_coverage", do_cov)
-          out("high_min", hi_min)
-          out("high_max", hi_max)
-          out("low_min", low_min)
-          out("low_max", low_max)
-          out("coverage_appids_input", cov_appids)
-          out("clear_run_high", clear_high)
-          out("continue_from_checkpoint", continue_cp)
-          out("config_version", brackets.get("version", 2))
-          PY
-          {
-            echo "mode=$MODE"
-            echo "advance=$ADVANCE"
-            echo "max_job_minutes=$MAX_JOB"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Summarize plan
-        run: |
-          {
-            echo "### Plan"
-            echo "- mode: ${{ steps.plan.outputs.mode }}"
-            echo "- week: ${{ steps.plan.outputs.week_index }} / ${{ steps.plan.outputs.cycle_weeks }}"
-            echo "- stages high/low/coverage: ${{ steps.plan.outputs.do_high }}/${{ steps.plan.outputs.do_low }}/${{ steps.plan.outputs.do_coverage }}"
-            echo "- high: ${{ steps.plan.outputs.high_min }}..${{ steps.plan.outputs.high_max }}"
-            echo "- low: ${{ steps.plan.outputs.low_min }}..${{ steps.plan.outputs.low_max }}"
-            echo "- continue: ${{ steps.plan.outputs.continue_from_checkpoint }}"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Ensure local info.db (for coverage queue)
-        if: steps.plan.outputs.do_coverage == 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p db/info
-          uv run python - <<'PY'
-          from pathlib import Path
-          from huggingface_hub import hf_hub_download
-          import os
-          repo = os.environ["HF_REPO"]
-          dest = Path("db/info/steam_apps_info.db")
-          if dest.is_file():
-              print("info.db already present")
-          else:
-              p = hf_hub_download(repo_id=repo, repo_type="dataset", filename="info/steam_apps_info.db")
-              dest.write_bytes(Path(p).read_bytes())
-              print("downloaded info.db")
-          PY
-
-      - name: Build coverage appid list
-        id: coverage
-        if: steps.plan.outputs.do_coverage == 'true'
-        run: |
-          set -euo pipefail
-          if [ -n "${{ steps.plan.outputs.coverage_appids_input }}" ]; then
-            echo "coverage_appids=${{ steps.plan.outputs.coverage_appids_input }}" >> "$GITHUB_OUTPUT"
-            echo "Using continue coverage_appids"
-            exit 0
-          fi
-          uv run python tools/gha_rotation.py --repo "$HF_REPO" coverage-appids \
-            --info-db db/info/steam_apps_info.db \
-            --week "${{ steps.plan.outputs.week_index }}" \
-            --github-output
-
-      - name: Crawl stages
-        id: crawl
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HF_REPO: ${{ env.HF_REPO }}
-        run: |
-          set -euo pipefail
-          MAX_JOB="${{ steps.plan.outputs.max_job_minutes }}"
-          JOB_START=$(date +%s)
-          DEADLINE=$(( JOB_START + MAX_JOB * 60 ))
-          remaining_minutes() {
-            local left=$(( (DEADLINE - $(date +%s)) / 60 ))
-            [ "$left" -lt 0 ] && left=0
-            echo "$left"
-          }
-
-          dispatch_continue() {
-            local stage="$1" min_p="$2" max_p="$3" week="$4" cov="$5"
-            gh workflow run "Steam reviews (remote)" \
-              --ref "${{ github.ref_name }}" \
-              -f mode=continue \
-              -f stage="$stage" \
-              -f min_priority="$min_p" \
-              -f max_priority="$max_p" \
-              -f week="$week" \
-              -f coverage_appids="$cov" \
-              -f advance_on_success=true \
-              -f max_job_minutes="${{ steps.plan.outputs.max_job_minutes }}"
-            echo "Dispatched continue stage=$stage"
-          }
-
-          echo "stages_complete=false" >> "$GITHUB_OUTPUT"
-          echo "pending_continue=" >> "$GITHUB_OUTPUT"
-          WEEK="${{ steps.plan.outputs.week_index }}"
-
-          run_pipeline() {
-            # args forwarded to pipeline.cli
-            set +e
-            uv run python -m pipeline.cli "$@"
-            local code=$?
-            set -e
-            return $code
-          }
-
-          # ---- HIGH ----
-          if [ "${{ steps.plan.outputs.do_high }}" = "true" ]; then
-            LEFT=$(remaining_minutes)
-            ARGS=(
-              --base-path "$GITHUB_WORKSPACE"
-              --workspace remote
-              --hf-repo "$HF_REPO"
-              --min-priority "${{ steps.plan.outputs.high_min }}"
-              --max-minutes "$LEFT"
-              --pics-reserve-minutes 0
-              --log-level INFO
-            )
-            if [ -n "${{ steps.plan.outputs.high_max }}" ]; then
-              ARGS+=(--max-priority "${{ steps.plan.outputs.high_max }}")
-            fi
-            if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ]; then
-              ARGS+=(--continue-from-checkpoint)
-            elif [ "${{ steps.plan.outputs.clear_run_high }}" = "true" ]; then
-              ARGS+=(--clear-run)
-            fi
-            echo "HIGH max-minutes=$LEFT"
-            if run_pipeline "${ARGS[@]}"; then
-              echo "high_exit=0" >> "$GITHUB_OUTPUT"
-            else
-              CODE=$?
-              echo "high_exit=$CODE" >> "$GITHUB_OUTPUT"
-              if [ "$CODE" -eq 2 ]; then
-                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band high
-                dispatch_continue high "${{ steps.plan.outputs.high_min }}" "${{ steps.plan.outputs.high_max }}" "$WEEK" ""
-                echo "pending_continue=high" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band high
-              exit "$CODE"
-            fi
-          else
-            echo "high_exit=skipped" >> "$GITHUB_OUTPUT"
-          fi
-
-          # ---- LOW ----
-          if [ "${{ steps.plan.outputs.do_low }}" = "true" ]; then
-            LEFT=$(remaining_minutes)
-            if [ "$LEFT" -lt 5 ]; then
-              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low
-              dispatch_continue low "${{ steps.plan.outputs.low_min }}" "${{ steps.plan.outputs.low_max }}" "$WEEK" ""
-              echo "pending_continue=low" >> "$GITHUB_OUTPUT"
-              echo "low_exit=deferred" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            ARGS=(
-              --base-path "$GITHUB_WORKSPACE"
-              --workspace remote
-              --hf-repo "$HF_REPO"
-              --min-priority "${{ steps.plan.outputs.low_min }}"
-              --max-priority "${{ steps.plan.outputs.low_max }}"
-              --max-minutes "$LEFT"
-              --pics-reserve-minutes 0
-              --log-level INFO
-            )
-            if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ] && [ "${{ steps.plan.outputs.band }}" = "continue-low" ]; then
-              ARGS+=(--continue-from-checkpoint)
-            fi
-            echo "LOW week=$WEEK max-minutes=$LEFT"
-            if run_pipeline "${ARGS[@]}"; then
-              echo "low_exit=0" >> "$GITHUB_OUTPUT"
-            else
-              CODE=$?
-              echo "low_exit=$CODE" >> "$GITHUB_OUTPUT"
-              if [ "$CODE" -eq 2 ]; then
-                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band low
-                dispatch_continue low "${{ steps.plan.outputs.low_min }}" "${{ steps.plan.outputs.low_max }}" "$WEEK" ""
-                echo "pending_continue=low" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band low
-              exit "$CODE"
-            fi
-          else
-            echo "low_exit=skipped" >> "$GITHUB_OUTPUT"
-          fi
-
-          # ---- COVERAGE (NULL/0) ----
-          if [ "${{ steps.plan.outputs.do_coverage }}" = "true" ]; then
-            LEFT=$(remaining_minutes)
-            COV="${{ steps.coverage.outputs.coverage_appids }}"
-            if [ -z "$COV" ]; then
-              echo "Coverage: no appids due this week"
-              echo "coverage_exit=0" >> "$GITHUB_OUTPUT"
-            else
-              if [ "$LEFT" -lt 5 ]; then
-                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band coverage
-                dispatch_continue coverage "" "" "$WEEK" "$COV"
-                echo "pending_continue=coverage" >> "$GITHUB_OUTPUT"
-                echo "coverage_exit=deferred" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              ARGS=(
-                --base-path "$GITHUB_WORKSPACE"
-                --workspace remote
-                --hf-repo "$HF_REPO"
-                --include-unprioritized
-                --appids "$COV"
-                --max-minutes "$LEFT"
-                --pics-reserve-minutes 0
-                --log-level INFO
-              )
-              if [ "${{ steps.plan.outputs.continue_from_checkpoint }}" = "true" ] && [ "${{ steps.plan.outputs.band }}" = "continue-coverage" ]; then
-                ARGS+=(--continue-from-checkpoint)
-              else
-                ARGS+=(--clear-run)
-              fi
-              echo "COVERAGE week=$WEEK apps=$(echo "$COV" | tr ',' '\n' | grep -c . || true) max-minutes=$LEFT"
-              if run_pipeline "${ARGS[@]}"; then
-                echo "coverage_exit=0" >> "$GITHUB_OUTPUT"
-                uv run python tools/gha_rotation.py --repo "$HF_REPO" coverage-mark-success --appids "$COV"
-              else
-                CODE=$?
-                echo "coverage_exit=$CODE" >> "$GITHUB_OUTPUT"
-                if [ "$CODE" -eq 2 ]; then
-                  uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status budget --band coverage
-                  dispatch_continue coverage "" "" "$WEEK" "$COV"
-                  echo "pending_continue=coverage" >> "$GITHUB_OUTPUT"
-                  exit 0
-                fi
-                uv run python tools/gha_rotation.py --repo "$HF_REPO" mark-incomplete --status error --band coverage
-                exit "$CODE"
-              fi
-            fi
-          else
-            echo "coverage_exit=skipped" >> "$GITHUB_OUTPUT"
-          fi
-
-          echo "stages_complete=true" >> "$GITHUB_OUTPUT"
-          exit 0
-
-      - name: Advance week
-        if: success() && steps.crawl.outputs.stages_complete == 'true' && steps.plan.outputs.advance == 'true'
-        run: |
-          uv run python tools/gha_rotation.py --repo "$HF_REPO" advance \
-            --band "${{ steps.plan.outputs.band }}" \
-            --config-version "${{ steps.plan.outputs.config_version }}"
-
-      - name: Outcome
-        if: always()
-        run: |
-          {
-            echo "### Outcome"
-            echo "- stages_complete: ${{ steps.crawl.outputs.stages_complete }}"
-            echo "- pending_continue: ${{ steps.crawl.outputs.pending_continue }}"
-            echo "- high/low/coverage: ${{ steps.crawl.outputs.high_exit }}/${{ steps.crawl.outputs.low_exit }}/${{ steps.crawl.outputs.coverage_exit }}"
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Crawl ${{ matrix.stage }}
+        run: uv run python -m tools.gha_rotation run-stage ${{ matrix.stage }}
