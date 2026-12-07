@@ -5,9 +5,11 @@
 # rest until the next first Tuesday) and keeps per-stage progress in
 # scheduler/progress.json, committed to the default branch.
 #
-# Stages run in order high -> low -> coverage, each as its own job with its own
-# time budget. A stage that stops on its budget or fails dispatches this workflow
-# again (bounded by MAX_LAUNCHES); the new run resumes where the week stopped.
+# Stages run in order hot -> tail, each as its own job with its own time budget.
+# hot: apps at or above a priority threshold (top 500 measured plus new apps), weekly.
+# tail: every other app, 1/50 per week. A stage that stops on its budget or fails
+# dispatches this workflow again (bounded by MAX_LAUNCHES); the new run resumes
+# where the week stopped.
 # PICS: separate workflow (every 14 days, Saturday).
 
 name: Steam reviews (remote)
@@ -23,7 +25,7 @@ permissions:
   actions: write # lets a run dispatch its own continuation
 
 concurrency:
-  group: steam-reviews-live
+  group: steam-reviews-hub
   cancel-in-progress: false
 
 env:
@@ -53,7 +55,7 @@ jobs:
       max-parallel: 1 # sequential; the script also refuses to run a stage before its predecessor is done
       fail-fast: true
       matrix:
-        stage: [high, low, coverage]
+        stage: [hot, tail]
     env:
       CRAWL_DATE: ${{ needs.plan.outputs.today }}
       GH_TOKEN: ${{ github.token }}
