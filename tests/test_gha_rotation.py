@@ -43,8 +43,8 @@ def test_hot_threshold_includes_new_apps_and_top_measured_apps():
 
 
 def test_tail_due_selects_apps_for_week_slot():
-    apps = [(49, None), (50, 0.5), (51, 0.8), (52, None), (102, None)]
-    assert tail_due(apps, week=3) == [52, 102]
+    apps = [(49, None), (50, 0.5), (51, 0.8), (19, None), (32, None)]
+    assert tail_due(apps, week=3) == [19, 32]
 
 
 def test_workflow_allows_scheduler_continuations():
