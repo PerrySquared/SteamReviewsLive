@@ -5,7 +5,7 @@ Valve typically touches Steam around Tuesday evening US time (often near
 blackout as a no-crawl zone and size each process's ``max_minutes`` so the
 run ends *before* that blackout starts.
 
-Default blackout: Tuesday 20:00 UTC → Wednesday 02:00 UTC (6 hours).
+Default blackout: Tuesday 21:00 UTC → Wednesday 03:00 UTC (6 hours).
 Duration must be >= 6 hours.
 
 Usage at pipeline start::
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 DEFAULT_WEEKDAY = 1  # Tuesday (Mon=0 … Sun=6)
-DEFAULT_START_HOUR = 20
+DEFAULT_START_HOUR = 21
 DEFAULT_START_MINUTE = 0
 DEFAULT_DURATION_HOURS = 6.0
 DEFAULT_MARGIN_MINUTES = 30.0

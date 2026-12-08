@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from pipeline.steam_maintenance import (
     MaintenanceWindow,
@@ -19,6 +19,17 @@ def _tue_window() -> MaintenanceWindow:
 
 def test_default_window_at_least_six_hours() -> None:
     assert MaintenanceWindow().duration_hours >= 6.0
+
+
+def test_default_window_has_three_hour_buffers_around_reference_time() -> None:
+    w = MaintenanceWindow()
+    start = datetime(2026, 9, 22, 21, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 23, 3, 0, tzinfo=UTC)
+
+    assert not in_maintenance_window(start - timedelta(minutes=1), w)
+    assert in_maintenance_window(start, w)
+    assert in_maintenance_window(end - timedelta(minutes=1), w)
+    assert not in_maintenance_window(end, w)
 
 
 def test_duration_below_six_rejected() -> None:

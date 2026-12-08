@@ -50,6 +50,7 @@ def test_tail_due_selects_apps_for_week_slot():
 def test_workflow_allows_scheduler_continuations():
     text = (ROOT / ".github/workflows/steam-reviews.yml").read_text()
     assert "timeout-minutes: 330" in text
+    assert 'cron: "0 4 * * 3"' in text
     assert "workflow_dispatch" in text
     scheduler = (ROOT / "tools/gha_rotation.py").read_text()
     assert "actions: write" in text

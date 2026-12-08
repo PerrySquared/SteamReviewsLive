@@ -1,7 +1,8 @@
 # SteamReviewsLive - hands-off weekly crawl
 #
-# Cron starts a run every Tuesday 02:15 UTC. tools/gha_rotation.py derives the
-# crawl week from the date (week 1 = first Tuesday of the year, weeks 1..50, then
+# Cron starts a run every Wednesday 04:00 UTC, one hour after the blackout.
+# tools/gha_rotation.py derives the crawl week from the date (week 1 = first
+# Tuesday of the year, weeks 1..50, then
 # rest until the next first Tuesday) and keeps per-stage progress in
 # scheduler/progress.json, committed to the default branch.
 #
@@ -16,7 +17,7 @@ name: Steam reviews (remote)
 
 on:
   schedule:
-    - cron: "15 2 * * 2" # Tuesday 02:15 UTC
+    - cron: "0 4 * * 3" # Wednesday 04:00 UTC
   workflow_dispatch: # no inputs; used by a run to continue itself
 
 permissions:
