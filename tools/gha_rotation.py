@@ -8,16 +8,16 @@ Calendar
   The week number is a pure function of the date: no counter, no drift.
 
 Stages (strictly in order, each its own CI job and its own time budget)
-  hot   crawled every week with --min-priority. Priority is the review rate measured at an
+  hot:  crawled every week with --min-priority. Priority is the review rate measured at an
         app's last crawl (reviews per second); NEW_APP_PRIORITY (1.0) is the value the catalog
         gives newly released apps, so those are always hot. The threshold is the priority of the
         HOT_APPS-th highest measured app (0 < priority < 1.0), recomputed from the info DB every
         time the stage starts (a resumed run sees the priorities its first slice updated). Ties
         that would stretch the measured set past HOT_CAP raise the threshold; at the limit only
         the new apps stay hot.
-  tail  every released app in this week's slot: appid % CYCLE_WEEKS == week - 1, passed to the
-        crawler as --appids. An app that is also hot is crawled twice; the second pass only
-        fetches reviews newer than the stored frontier.
+  tail: every released app in this week's slot: appid are spread over 50 weeks via hash function,
+        passed to the crawler as --appids. An app that is also hot is crawled twice; the second
+        pass only fetches reviews newer than the stored frontier.
 
 Steam maintenance: the pipeline stops itself before the weekly blackout window. A stage is not
 started, and no continuation is requested, when fewer than MIN_USEFUL_MINUTES remain before it.
@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -53,8 +54,11 @@ from pipeline.hf_store import HfStore
 from pipeline.queue import _released_eligibility
 from pipeline.steam_maintenance import effective_max_minutes
 
-CYCLE_WEEKS = 50
 STAGES = ("hot", "tail")
+CYCLE_WEEKS = 50
+TAIL_HASH_VERSION = 1
+TAIL_HASH_DIGEST_SIZE = 8
+TAIL_HASH_PERSON = b"AppidsTail"
 HOT_APPS = 500  # measured apps in the weekly hot set
 HOT_CAP = 2 * HOT_APPS  # ties may stretch the measured set up to this many apps
 NEW_APP_PRIORITY = 1.0  # catalog value for newly released apps; not a measured rate
@@ -193,8 +197,28 @@ def hot_threshold(
     return threshold, sum(p >= threshold for p in measured) + new
 
 
-def tail_due(apps: list[tuple[int, float | None]], week: int) -> list[int]:
-    return [appid for appid, _ in apps if appid % CYCLE_WEEKS == week - 1]
+def tail_bucket(appid: int) -> int:
+    """Stable assignment of an appid to one of the annual tail buckets."""
+    payload = f"{TAIL_HASH_VERSION}:{appid}".encode("ascii")
+    digest = hashlib.blake2b(
+        payload,
+        digest_size=8,
+        person=TAIL_HASH_PERSON,
+    ).digest()
+
+    value = int.from_bytes(digest, byteorder="big")
+    return value % CYCLE_WEEKS
+
+
+def tail_due(
+    apps: list[tuple[int, float | None]],
+    week: int,
+) -> list[int]:
+    """Return apps assigned to this week's tail bucket."""
+    if not 1 <= week <= CYCLE_WEEKS:
+        raise ValueError(f"Invalid crawl week: {week}")
+
+    return [appid for appid, _ in apps if tail_bucket(appid) == week - 1]
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +251,6 @@ def build_args(
 
 def aligned_budget_minutes(now: datetime | None = None) -> int:
     """Minutes a stage will really get: the pipeline caps its budget before the Steam blackout."""
-
     return int(effective_max_minutes(STAGE_BUDGET_MINUTES, now=now) or 0)
 
 
@@ -303,12 +326,14 @@ def run_stage(repo: str, stage: str, *, today: date, base_path: Path) -> int:
             return 0
 
         detail = f"priority >= {hot_min!r}, {hot_count} apps"
+
     else:
         hot_min = None
         appids = tail_due(apps, week)
         if not appids:
             progress["stages"][stage] = "done"
             save_progress(progress, f"scheduler: {tag} done (no apps due)")
+
             _summary(f"{tag}: no apps due")
 
             return 0
