@@ -7,7 +7,7 @@
 # scheduler/progress.json, committed to the default branch.
 #
 # Stages run in order hot -> tail, each as its own job with its own time budget.
-# hot: apps at or above a priority threshold (top 500 measured plus new apps), weekly.
+# hot: apps at or above a priority threshold (top N measured plus new apps), weekly.
 # tail: every other app, 1/50 per week. A stage that stops on its budget or fails
 # dispatches this workflow again (bounded by MAX_LAUNCHES); the new run resumes
 # where the week stopped.
