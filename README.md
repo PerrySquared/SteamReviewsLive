@@ -137,4 +137,4 @@ Some extremely high-review titles can exhaust or stop a normal cursor walk befor
 The dedicated .patch deep-dump helper modifies the project to split a time range into independent Recent-cursor windows; it uses a separate data root and does not publish to remote.
 
 ## Notes
-_Currently used as the provider for [this](https://huggingface.co/datasets/PerrySquared/SteamReviewsLive) HF dataset_
+_Currently used as the provider for [this](https://huggingface.co/datasets/PerrySquared/SteamReviewsLive) HF dataset in a separate cloned repo to not pollute commit history with state changes._
