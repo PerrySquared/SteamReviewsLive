@@ -1,0 +1,354 @@
+diff --git a/crawler/crawler.py b/crawler/crawler.py
+index 000fe26..70aef18 100644
+--- a/crawler/crawler.py
++++ b/crawler/crawler.py
+@@ -77,12 +77,17 @@ class ReviewsCrawler:
+         await self.close()
+ 
+     async def fetch_app_reviews(
+-        self, app_id: int, until_timestamp: int | None = None
++        self,
++        app_id: int,
++        until_timestamp: int | None = None,
++        param_overrides: dict | None = None,
+     ) -> AsyncGenerator[list[dict], None]:
+         if self.session is None or self.session.closed:
+             raise RuntimeError("session not open; use 'async with ReviewsCrawler()'")
+ 
+         parameters = {**self.QUERY_PARAMETERS_BASE, "appid": int(app_id)}
++        if param_overrides:
++            parameters.update(param_overrides)
+         seen_cursors: deque[str] = deque(maxlen=50)
+         pages = 0
+         self.reviews_counted = 0
+diff --git a/tools/__init__.py b/tools/__init__.py
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/tools/__init__.py
+@@ -0,0 +1 @@
++
+diff --git a/tools/deep_dump/windowed_crawl.py b/tools/deep_dump/windowed_crawl.py
+new file mode 100644
+index 0000000..2d91e12
+--- /dev/null
++++ b/tools/deep_dump/windowed_crawl.py
+@@ -0,0 +1,326 @@
++"""Time-windowed GetAppReviews crawl for apps where a single cursor dies early.
++
++Purpose
++=======
++This is a one-off recovery helper for apps where a normal ``Recent`` cursor
++walk stops well before the app's reported ``total_reviews``.
++It is intended for a small number of titles, not for the main crawling
++force.
++
++``GetAppReviews`` endpoint accepts both ``date_range_start`` and
++``date_range_end`` as Unix create-time bounds. Each time window is crawled as
++an independent cursor walk starting with ``cursor="*"``. This module:
++
++1. Splits the requested inclusive time range into fixed-size windows
++   (30 days by default).
++2. Crawls each window using ``filter=Recent`` and, when ``--also-updated`` is
++   supplied, performs a second pass using ``filter=Updated``.
++3. Upserts the returned reviews into an open batch under the dedicated
++   ``--base-path``. The database schema is the same as the main pipeline.
++4. Freezes the open ``*.db.tmp`` batch into a ``*.db`` file after the crawl.
++
++Setup and usage
++===============
++Use a separate data root so this one-off crawl does not interfere with
++production database merges. For example, from the repository root:
++
++    mkdir -p /data/game_deep/{db/merged,db/info,checkpoints}
++
++You may optionally copy ``info.db`` into that data root if you want to use
++catalog tools against the resulting data later.
++
++With the project's virtual environment active, run from the repository root:
++
++    python -m tools.deep_dump.windowed_crawl \\
++      --base-path /data/game_deep \\
++      --appid 730 \\
++      --window-days 30
++
++The optional ``--start-ts`` and ``--end-ts`` arguments are Unix timestamps.
++The default start is 2004-01-01 00:00:00 UTC and the default end is the current
++UTC time. For example, to use 14-day windows with explicit bounds:
++
++    python -m tools.deep_dump.windowed_crawl \\
++      --base-path /data/game_deep \\
++      --appid 730 \\
++      --start-ts [ts] \\
++      --end-ts [ts] \\
++      --window-days 14
++
++Progress is stored at
++``<base-path>/deep_dump_progress_<appid>.json``. With resume enabled (the
++default), windows recorded as completed are skipped on the next run.
++
++Operational notes
++=================
++* There is no guarantee that the sum of the window results will equal
++  ``total_reviews``.
++* ``STEAM_WEBAPI_KEY`` may help with rate limits, but it is not required.
++* This helper writes to the local dedicated data root only. It does not publish
++  the resulting database to a remote destination; handle that separately.
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import json
++import logging
++import sys
++from dataclasses import dataclass
++from datetime import UTC, datetime
++from pathlib import Path
++
++from crawler.crawler import ReviewsCrawler
++from db.open_batch import freeze_open_batch, open_batch_path
++from db.writer import Writer
++
++logger = logging.getLogger(__name__)
++
++# Steam public store era; safe lower bound for create-time windows
++DEFAULT_START = datetime(2004, 1, 1, tzinfo=UTC)
++
++# filter enum: 1=Recent, 2=Updated
++FILTER_RECENT = 1
++FILTER_UPDATED = 2
++
++
++@dataclass(frozen=True)
++class Window:
++    start: int
++    end: int
++    filter_id: int
++
++    @property
++    def key(self) -> str:
++        return f"{self.filter_id}:{self.start}:{self.end}"
++
++
++def _windows(
++    start_ts: int,
++    end_ts: int,
++    window_days: int,
++    *,
++    also_updated: bool,
++) -> list[Window]:
++    if end_ts <= start_ts:
++        raise ValueError("end-ts must be greater than start-ts")
++    if window_days < 1:
++        raise ValueError("window-days must be >= 1")
++
++    step = window_days * 86400
++    out: list[Window] = []
++    t = start_ts
++    while t < end_ts:
++        w_end = min(t + step - 1, end_ts)  # inclusive end for API
++        out.append(Window(start=t, end=w_end, filter_id=FILTER_RECENT))
++        if also_updated:
++            out.append(Window(start=t, end=w_end, filter_id=FILTER_UPDATED))
++        t += step
++    return out
++
++
++def _progress_path(base_path: Path, appid: int) -> Path:
++    return base_path / f"deep_dump_progress_{appid}.json"
++
++
++def _load_progress(path: Path) -> dict:
++    if not path.is_file():
++        return {"completed": {}, "counts": {}}
++    try:
++        data = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError):
++        return {"completed": {}, "counts": {}}
++    data.setdefault("completed", {})
++    data.setdefault("counts", {})
++    return data
++
++
++def _save_progress(path: Path, data: dict) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(path.suffix + ".tmp")
++    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
++    tmp.replace(path)
++
++
++async def _crawl_window(
++    crawler: ReviewsCrawler,
++    writer: Writer,
++    appid: int,
++    window: Window,
++) -> tuple[int, str | None, int | None]:
++    overrides: dict[str, object] = {
++        "filter": window.filter_id,
++        "date_range_start": window.start,
++        "date_range_end": window.end,
++        "cursor": "*",
++    }
++    counted = 0
++    async for page in crawler.fetch_app_reviews(appid, param_overrides=overrides):
++        if not page:
++            continue
++        await writer.write_to_reviews_db(page)
++        counted += len(page)
++
++    return counted, crawler.finish_reason, crawler.steam_reviews_total
++
++
++async def run_deep_dump(
++    *,
++    base_path: Path,
++    appid: int,
++    start_ts: int,
++    end_ts: int,
++    window_days: int,
++    also_updated: bool,
++    resume: bool,
++) -> int:
++    base_path = base_path.resolve()
++    base_path.mkdir(parents=True, exist_ok=True)
++    (base_path / "db" / "merged").mkdir(parents=True, exist_ok=True)
++
++    progress_file = _progress_path(base_path, appid)
++    progress = _load_progress(progress_file) if resume else {"completed": {}, "counts": {}}
++    if not resume:
++        _save_progress(progress_file, progress)
++
++    windows = _windows(start_ts, end_ts, window_days, also_updated=also_updated)
++    logger.info(
++        "deep dump appid=%s windows=%d window_days=%d range=%s..%s also_updated=%s base=%s",
++        appid,
++        len(windows),
++        window_days,
++        start_ts,
++        end_ts,
++        also_updated,
++        base_path,
++    )
++
++    total_rows = 0
++    async with ReviewsCrawler() as crawler, Writer(appid, base_path) as writer:
++        for i, window in enumerate(windows, start=1):
++            if resume and progress["completed"].get(window.key):
++                logger.info(
++                    "skip completed window %d/%d %s",
++                    i,
++                    len(windows),
++                    window.key,
++                )
++                continue
++
++            logger.info(
++                "window %d/%d filter=%s %s .. %s",
++                i,
++                len(windows),
++                window.filter_id,
++                datetime.fromtimestamp(window.start, UTC).isoformat(),
++                datetime.fromtimestamp(window.end, UTC).isoformat(),
++            )
++            counted, reason, summary_total = await _crawl_window(crawler, writer, appid, window)
++            total_rows += counted
++            progress["completed"][window.key] = {
++                "counted": counted,
++                "finish_reason": reason,
++                "summary_total": summary_total,
++                "finished_at": datetime.now(UTC).isoformat(),
++            }
++            progress["counts"][window.key] = counted
++            _save_progress(progress_file, progress)
++            logger.info(
++                "window done key=%s counted=%d reason=%s",
++                window.key,
++                counted,
++                reason,
++            )
++
++    frozen = freeze_open_batch(base_path)
++    open_left = open_batch_path(base_path)
++    logger.info(
++        "deep dump finished appid=%s window_row_sum=%s frozen=%s open_left=%s progress=%s",
++        appid,
++        total_rows,
++        frozen,
++        open_left,
++        progress_file,
++    )
++    if frozen is None and open_left is not None:
++        logger.warning("open batch still .tmp — freeze did not produce a .db")
++        return 2
++    return 0
++
++
++def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
++    p = argparse.ArgumentParser(
++        description="Windowed GetAppReviews dump for huge apps (separate base-path).",
++    )
++    p.add_argument("--base-path", type=Path, required=True, help="Dedicated data root")
++    p.add_argument("--appid", type=int, required=True)
++    p.add_argument(
++        "--start-ts",
++        type=int,
++        default=int(DEFAULT_START.timestamp()),
++        help="Unix start (default 2004-01-01 UTC)",
++    )
++    p.add_argument(
++        "--end-ts",
++        type=int,
++        default=None,
++        help="Unix end inclusive bound (default: now UTC)",
++    )
++    p.add_argument("--window-days", type=int, default=30, help="Window width in days")
++    p.add_argument(
++        "--also-updated",
++        action="store_true",
++        help="Second pass per window with filter=Updated",
++    )
++    p.add_argument(
++        "--no-resume",
++        action="store_true",
++        help="Ignore progress file and redo all windows (still one Writer wipe on start)",
++    )
++    p.add_argument(
++        "--log-level",
++        default="INFO",
++        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
++    )
++    return p.parse_args(argv)
++
++
++def main(argv: list[str] | None = None) -> int:
++    args = _parse_args(argv)
++    logging.basicConfig(
++        level=getattr(logging, args.log_level),
++        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
++        datefmt="%Y-%m-%d %H:%M:%S",
++    )
++    end_ts = args.end_ts if args.end_ts is not None else int(datetime.now(UTC).timestamp())
++    try:
++        return asyncio.run(
++            run_deep_dump(
++                base_path=args.base_path,
++                appid=args.appid,
++                start_ts=args.start_ts,
++                end_ts=end_ts,
++                window_days=args.window_days,
++                also_updated=args.also_updated,
++                resume=not args.no_resume,
++            )
++        )
++    except KeyboardInterrupt:
++        logger.warning("interrupted")
++        return 130
++    except (OSError, RuntimeError, ValueError) as exc:
++        logger.error("%s", exc)
++        return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
