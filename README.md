@@ -1,132 +1,140 @@
 # SteamReviewsLive
 
-Continuously crawl Steam store reviews into open-batch SQLite files, with optional Hugging Face remote storage and GitHub Actions scheduling.
+Continuously catalogs Steam games and crawls their recent reviews into resumable SQLite batches.
+The project can store everything locally or publish catalog, checkpoint, and review data to a HuggingFace dataset.
 
-## How it works
+## What it does
 
-1. **PICS + Store API** maintain an app catalog in `steam_apps_info.db` (ids, types, release fields, priority).
-2. **Reviews crawl** walks Steam `IUserReviewsService/GetAppReviews` (Recent), page by page, into a shared open batch (`db/merged/<ts>.db.tmp`).
-3. **First pass** for an app goes from the newest review backward until the list ends. **Later passes** stop at a stored **RecentEntry** frontier (a few newest timestamps), so only new reviews are fetched.
-4. **Trusted finishes** update priority, optional RunData, RecentEntry, and checkpoint. Aborts remove that app's rows from the open batch.
-5. **Open batch size** defaults to **3 GiB** (`OPEN_BATCH_BYTES`). On flush, `*.db.tmp` is renamed to `*.db` and (in remote mode) published.
-6. **Remote mode** treats Hub as source of truth: pull `info` + checkpoint → work locally → atomic commit of checkpoint + info [+ frozen `merged/*.db`]. Failed publish leaves local `*.db` for retry. Before freeze/publish, apps in the open batch that are not on the checkpoint are stripped (incomplete after kill/OOM).
-7. **Scheduling** runs PICS once per cadence, then review slices until the priority queue drains; budget hits continue from checkpoint without re-running PICS.
+- Fetches games and DLC from Steam PICS, plus release metadata from the public Store API.
+- Crawls `IUserReviewsService/GetAppReviews` with cursor-based pagination.
+- Reuses a per-app recent-review frontier to avoid downloading the same newest reviews repeatedly.
+- Writes reviews into open SQLite batches, freezes batches above 3 GiB or on a safe exit, and optionally publishes them with additional information (checkpoint, info) atomically.
+- Tracks priorities, run counts, completed appids, and incomplete crawl results for resumable scheduled runs.
+- Runs calendar-based hot/tail scheduling and keeps per-week progress in `scheduler/progress.json`.
 
-## Setup
+## Requirements
+
+- Python 3.12+
+- [`uv`](https://docs.astral.sh/uv/)
+- A HuggingFace dataset and write authentication if remote publishing is needed
 
 ```bash
 uv sync
 ```
 
-Requires Python 3.12+.
+## Local quick start
 
-## Local crawl
+Catalog:
 
 ```bash
-# catalog (app list + metadata)
-python -m PICS.info_fetcher --release-scope unreleased
-
-# reviews (default wall-clock budget 350 minutes; always capped before weekly Steam maintenance)
-python -m pipeline.cli --workspace local \
-  --min-priority 0 --include-unprioritized --max-minutes 350
-
-# specific apps
-python -m pipeline.cli --workspace local --appids 730,570
-
-# resume after interrupt / budget stop
-python -m pipeline.cli --workspace local \
-  --min-priority 0 --include-unprioritized --continue-from-checkpoint
+python -m PICS.info_fetcher --base-path data --release-scope unreleased
 ```
 
-Open batch: `db/merged/<ts>.db.tmp` → freeze to `*.db` on flush. Metadata: `db/info/steam_apps_info.db`.
-
-Optional env:
+Reviews:
 
 ```bash
-export OPEN_BATCH_BYTES=$((3 * 1024 * 1024 * 1024))   # e.g. freeze when above 3 GiB
+python -m pipeline.cli --base-path data --workspace local \
+  --min-priority 0 --include-unprioritized \
+  --continue-from-checkpoint
 ```
 
-## Remote (Hugging Face)
+Crawl selected appids:
 
 ```bash
-export HF_TOKEN=hf_...   # write token, or use GHA OIDC
-
-# catalog → Hub
-python -m PICS.info_fetcher --release-scope unreleased \
-  --workspace remote --hf-repo YOUR_USER/YOUR_DATASET
-
-# reviews → Hub
-python -m pipeline.cli --workspace remote \
-  --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0.001 --include-unprioritized
-
-# long run: continue across budget stops; sleep only for weekly maintenance
-python -m pipeline.cli --workspace remote \
-  --hf-repo YOUR_USER/YOUR_DATASET --min-priority 0 --include-unprioritized \
-  --continue-from-checkpoint --max-minutes 10080 \
-  --auto-continue
+python -m pipeline.cli --base-path data --workspace local --appids 730,570
 ```
 
-Hub layout: `info/steam_apps_info.db`, `checkpoints/checkpoint.json`, `merged/<ts>.db`.
+Crawl options:
 
-Auth: `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`, or GitHub Actions OIDC (`permissions: id-token: write`). Never commit tokens.
+- `--clear-run` resets completed appids for the selected checkpoint filter.
+- `--clear-recent-entries` forces a fresh review fetch for selected or all apps.
+- `--until-timestamp UNIX_SECONDS` applies a run-wide review timestamp cutoff.
+- `--max-priority VALUE` can be combined with `--min-priority` to select a priority band, but at least one must be present.
+- `--steam-maintenance-*` overrides the default UTC maintenance window.
+- `OPEN_BATCH_BYTES` overrides the default 3 GiB batch size.
 
-## Deployment
+A Steam Web API key is optional. Set `STEAM_WEBAPI_KEY` to reduce rate-limit pressure.
 
-Interactive bootstrap (prompts for paths, HF repo, token; writes `~/.config/steamreviews.env` with mode `600`):
+## Data layout
+
+Local workspace:
+
+```text
+data/
+├── db/
+│   ├── info/steam_apps_info.db
+│   └── merged/<timestamp>.db.tmp
+├── checkpoints/checkpoint.json
+└── runlog/
+```
+
+Frozen files are `<timestamp>.db` under `db/merged/`. Remote HF datasets layout:
+
+```text
+info/steam_apps_info.db
+checkpoints/checkpoint.json
+merged/<timestamp>.db
+```
+
+In remote mode, the pipeline reconciles local and Hub state, retries unpublished frozen batches, and publishes the info database, checkpoint, and frozen batches in one atomic commit. Failed publishes leave local `.db` files for retry.
+
+## Remote mode
+
+Authenticate with `HF_TOKEN` or configure HuggingFace OIDC:
 
 ```bash
-git clone <this-repo> && cd SteamReviewsLive
+export HF_TOKEN=hf_...
+
+python -m PICS.info_fetcher --base-path data --workspace remote \
+  --hf-repo YOUR_USER/YOUR_DATASET
+
+python -m pipeline.cli --base-path data --workspace remote \
+  --hf-repo YOUR_USER/YOUR_DATASET \
+  --min-priority 0 --include-unprioritized \
+  --continue-from-checkpoint --auto-continue --max-minutes 10080
+```
+
+## Scheduling
+
+Set the repository variable `HF_DATASET_REPO` to `user/dataset-name`.
+Additionally configure HF OIDC or a fine-grained `HF_TOKEN` secret.
+
+- `steam-reviews.yml` runs weekly at Wednesday 04:00 UTC.
+- The rotation uses two stages: `hot` and `tail`.
+- `hot` crawls the 1000 highest measured-priority released apps, plus new apps.
+- `tail` distributes released appids evenly across 50 yearly crawl weeks using a stable hash.
+- `pics-info.yml` refreshes the catalog every 14 days.
+
+Each stage starts before the Tuesday/Wednesday Steam maintenance window and stops without starting a continuation if too little usable time remains.
+A stage can re-dispatch its workflow, resuming from the Hub checkpoint up to six launches per week.
+
+## Combine review batches
+
+```bash
+python -m db.combine_merged --base-path data --output all_reviews.db
+```
+
+`db.combine_merged` unions finished `db/merged/*.db` files and upserts on Steam IDs:
+later sorted fragments win on conflicts.
+
+For a standalone merge of files from a directory:
+
+```bash
+python tools/hf_merge_shards.py --output steam_reviews_all.db --dir merged
+```
+
+## Server deployment
+
+The deployment script can install, configure, validate, and optionally run the crawler as a systemd service:
+
+```bash
 ./deploy/deploy.sh
 ```
 
-Useful modes:
+## Large app deep dump
 
-| Command | Purpose |
-|---------|---------|
-| `./deploy/deploy.sh` | Interactive setup + install |
-| `./deploy/deploy.sh --check` | Validate env without crawling |
-
-Required for remote work: **`HF_TOKEN`**, **`HF_DATASET_REPO`**, **`STEAM_BASE`**, **`REPO_DIR`**.  
-Optional: `GIT_URL` (`skip` if the tree is already present), `MIN_PRIORITY`, `SMOKE_APPIDS`.
-
-After setup, a typical long crawl under **tmux**:
-
-```bash
-tmux new -s crawl
-source ~/.config/steamreviews.env
-source "$REPO_DIR/.venv/bin/activate"
-cd "$REPO_DIR"
-
-python -m pipeline.cli \
-  --base-path "$STEAM_BASE" \
-  --workspace remote \
-  --hf-repo "$HF_DATASET_REPO" \
-  --min-priority 0 --include-unprioritized \
-  --continue-from-checkpoint \
-  --max-minutes 10080
-```
-
-## GitHub Actions
-
-Workflow: `.github/workflows/steam-reviews.yml`.
-
-1. Set repository variable **`HF_DATASET_REPO`** to `user/dataset-name`.
-2. Configure HF OIDC or a token secret as needed (do not put tokens in the workflow file).
-3. **Run workflow** → operation **`boot`** for a full first pass (`0+unprioritized`), or **`custom`** with a priority threshold.
-
-Scheduled cadences (weekly → yearly) use decreasing `min_priority` filters and `+unprioritized`. Continuations resume from the Hub checkpoint without re-running PICS. Default `max_minutes` in the workflow is **350**, with maintenance alignment available as in the CLI.
-
-## Combine published batches
-
-```bash
-python -m db.combine_merged --output all_reviews.db
-```
-
-Unions `db/merged/*.db` (or explicit paths). Upserts on `recommendationid` / `steamid` / etc.; later files win on conflict.
+Some extremely high-review titles can exhaust or stop a normal cursor walk before coverage is complete.
+The dedicated .patch deep-dump helper modifies the project to split a time range into independent Recent-cursor windows; it uses a separate data root and does not publish to remote.
 
 ## Notes
-
-- Updates use a RecentEntry timestamp frontier (not a full re-download).
-- `total_reviews` from the API is a snapshot; small diffs vs counted rows are normal.
-- HTTP 429 responses use exponential backoff (capped); large titles may pause for minutes.
-- Prefer `--continue-from-checkpoint` after interrupts; avoid `--clear-run` unless you intentionally reset completed appids for that filter.
+_Currently used as the provider for [this](https://huggingface.co/datasets/PerrySquared/SteamReviewsLive) HF dataset_
