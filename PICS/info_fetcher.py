@@ -42,7 +42,7 @@ class InfoFetcher:
     STORE_JITTER: ClassVar[float] = 0.2
     STORE_TIMEOUT: ClassVar[int] = 20
     STORE_RETRY_DELAY: ClassVar[float] = 15.0
-    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.4"
+    USER_AGENT: ClassVar[str] = "SteamReviewsLive/0.5"
 
     # get_product_info retries; gevent Timeout is BaseException
     PICS_PRODUCT_INFO_ATTEMPTS: ClassVar[int] = 5

@@ -1069,7 +1069,7 @@ client = [
 
 [[package]]
 name = "steamreviewslive"
-version = "0.4"
+version = "0.5"
 source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
