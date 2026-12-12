@@ -1,4 +1,5 @@
-# PICS / info_fetcher - every 14 days (Saturday), independent of the crawl calendar
+# PICS / info_fetcher - info scheduler 
+# runs every 14 days (Saturday), independent of the crawl calendar
 
 name: PICS info update
 
