@@ -591,11 +591,11 @@ class InfoFetcher:
 
             try:
                 client.logout()
-            except Exception as exc:  # noqa: BLE001
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
                 self._log(f"logout error before Store API phase: {exc}")
             try:
                 client.disconnect()
-            except Exception as exc:  # noqa: BLE001
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
                 self._log(f"disconnect error before Store API phase: {exc}")
 
             client = None
@@ -757,7 +757,7 @@ def main(
             store.publish_info_db(args.base_path, force=args.force_publish_info)
             InfoFetcher._log("published info.db to HF")
 
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, GeventTimeout) as exc:
         InfoFetcher._log(f"error: {exc}")
         return 1
 
