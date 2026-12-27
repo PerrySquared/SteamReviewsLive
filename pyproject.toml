@@ -11,5 +11,8 @@ dependencies = [
     "protobuf>=3.20,<4",
     "python-dotenv>=1.2.3",
     "sqlalchemy>=2.0.52",
-    "steam-rv[client]==1.5.3",
+    "steam-rv[client]==1.5.4",
 ]
+
+[tool.uv.sources]
+steam-rv = { git = "https://github.com/PerrySquared/ValvePython-steam", rev = "7b939d93a819965e7c3c614dd5a6f1baf43b28b8" }
