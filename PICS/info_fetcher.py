@@ -255,7 +255,6 @@ class InfoFetcher:
                     client.logout()
                 except (Exception, GeventTimeout) as exc:  # noqa: BLE001
                     self._log(f"logout error: {exc}")
-
                 try:
                     client.disconnect()
                 except (Exception, GeventTimeout) as exc:  # noqa: BLE001
@@ -587,8 +586,29 @@ class InfoFetcher:
                 changenumber = pending_changenumber
                 scanned_to = meta.scanned_to
 
-            # Store is HTTP-only; reuse the same logged-in client for post-Store PICS verify
+            # Store API uses HTTP only; disconnect Steam CM while it runs
+            self._log("disconnecting from Steam CM before Store API phase")
+
+            try:
+                client.logout()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"logout error before Store API phase: {exc}")
+            try:
+                client.disconnect()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"disconnect error before Store API phase: {exc}")
+
+            client = None
+
             release_dates_updated = asyncio.run(self.update_release_dates(appids_to_update, database))
+
+            # Use a fresh CM connection for post-Store PICS verification
+            self._log("reconnecting to Steam CM for state verification")
+
+            client = self.login_anonymous()
+
+            if client is None:
+                raise RuntimeError("Could not reconnect to Steam CM before state verification")
 
             verify_ids: list[int] = []
             with database.session() as session:
@@ -618,15 +638,15 @@ class InfoFetcher:
             }
 
         finally:
-            try:
-                client.logout()
-            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
-                self._log(f"logout error: {exc}")
-
-            try:
-                client.disconnect()
-            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
-                self._log(f"disconnect error: {exc}")
+            if client is not None:
+                try:
+                    client.logout()
+                except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                    self._log(f"logout error: {exc}")
+                try:
+                    client.disconnect()
+                except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                    self._log(f"disconnect error: {exc}")
 
             database.close()
 
