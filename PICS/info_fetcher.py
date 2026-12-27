@@ -35,7 +35,7 @@ class InfoFetcher:
     """Coordinate PICS, Store API, and info-database updates."""
 
     KEEP_TYPES: ClassVar[set[str]] = {"game", "dlc"}
-    BATCH: ClassVar[int] = 25
+    BATCH: ClassVar[int] = 500
     BATCH_PAUSE: ClassVar[float] = 0.5
     CHECKPOINT: ClassVar[int] = 100_000
     STORE_DELAY: ClassVar[float] = 1.0
@@ -279,7 +279,6 @@ class InfoFetcher:
         if last_exc is not None:
             raise last_exc
 
-        self._log("  PICS response received")
         apps = info.get("apps") or {}
         found: list[dict] = []
 
