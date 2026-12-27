@@ -35,7 +35,7 @@ class InfoFetcher:
     """Coordinate PICS, Store API, and info-database updates."""
 
     KEEP_TYPES: ClassVar[set[str]] = {"game", "dlc"}
-    BATCH: ClassVar[int] = 500
+    BATCH: ClassVar[int] = 25
     BATCH_PAUSE: ClassVar[float] = 0.5
     CHECKPOINT: ClassVar[int] = 100_000
     STORE_DELAY: ClassVar[float] = 1.0
@@ -56,15 +56,29 @@ class InfoFetcher:
     def _log(msg: str) -> None:
         logger.info("%s", msg)
 
-    def login_anonymous(self, client: SteamClient, max_attempts: int = 5) -> bool:
+    def login_anonymous(self, max_attempts: int = 5) -> SteamClient | None:
         for attempt in range(1, max_attempts + 1):
-            if client.anonymous_login() == EResult.OK:
-                return True
+            client = SteamClient(protocol=SteamClient.PROTOCOL_WEBSOCKET)
 
-            self._log(f"anonymous login failed (attempt {attempt}), retrying…")
-            time.sleep(5 * attempt)
+            try:
+                if client.anonymous_login() == EResult.OK:
+                    self._log(f"anonymous Steam login succeeded (attempt {attempt})")
+                    return client
 
-        return False
+                self._log(f"anonymous login failed (attempt {attempt})")
+
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                self._log(f"anonymous login error (attempt {attempt}): {type(exc).__name__}: {exc}")
+
+            try:
+                client.disconnect()
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                self._log(f"disconnect error: {exc}")
+
+            if attempt < max_attempts:
+                time.sleep(5 * attempt)
+
+        return None
 
     @staticmethod
     def parse_release_date(
@@ -190,11 +204,15 @@ class InfoFetcher:
 
         return filtered_appids
 
-    def probe_pics(self, client: SteamClient, ids: list[int]) -> tuple[list[dict], int]:
-        """Fetch product info and return kept entries plus the number of PICS app records."""
+    def probe_pics(
+        self,
+        client: SteamClient,
+        ids: list[int],
+    ) -> tuple[list[dict], int, SteamClient]:
+        """Fetch product info, returning entries, raw PICS count, and live client."""
         if not ids:
             self._log("  PICS request: 0 AppIDs")
-            return [], 0
+            return [], 0, client
 
         self._log(f"  PICS request: {len(ids)} AppIDs range={min(ids)}-{max(ids)}")
 
@@ -204,9 +222,14 @@ class InfoFetcher:
         for attempt in range(1, self.PICS_PRODUCT_INFO_ATTEMPTS + 1):
             try:
                 if not getattr(client, "logged_on", False):
-                    self._log("  PICS client not logged on; re-authenticating")
-                    if not self.login_anonymous(client):
-                        raise RuntimeError("anonymous Steam re-login failed during PICS probe")
+                    self._log("  PICS client not logged on; creating a fresh connection")
+
+                    replacement = self.login_anonymous()
+
+                    if replacement is None:
+                        raise RuntimeError("anonymous Steam login failed during PICS probe")
+
+                    client = replacement
 
                 info = (
                     client.get_product_info(
@@ -220,7 +243,7 @@ class InfoFetcher:
                 last_exc = None
                 break
 
-            except (Exception, GeventTimeout) as exc:  # noqa: BLE001 - gevent Timeout is BaseException
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
                 last_exc = exc
 
                 self._log(
@@ -228,25 +251,30 @@ class InfoFetcher:
                     f"{type(exc).__name__}: {exc}"
                 )
 
+                try:
+                    client.logout()
+                except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                    self._log(f"logout error: {exc}")
+
+                try:
+                    client.disconnect()
+                except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                    self._log(f"disconnect error: {exc}")
+
                 if attempt >= self.PICS_PRODUCT_INFO_ATTEMPTS:
                     break
 
                 sleep_seconds = self.PICS_PRODUCT_INFO_BACKOFF**attempt
                 self._log(f"  reconnect/backoff {sleep_seconds:.1f}s before next attempt")
 
-                try:
-                    client.logout()
-                except Exception:  # noqa: BLE001, S110
-                    pass
-                try:
-                    client.disconnect()
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
                 time.sleep(sleep_seconds)
 
-                if not self.login_anonymous(client):
-                    self._log("  PICS re-login failed after disconnect; will retry request if attempts remain")
+                replacement = self.login_anonymous()
+                if replacement is None:
+                    last_exc = RuntimeError("anonymous Steam login failed after PICS connection failure")
+                    self._log("  fresh PICS client login failed; will retry")
+                else:
+                    client = replacement
 
         if last_exc is not None:
             raise last_exc
@@ -259,6 +287,7 @@ class InfoFetcher:
             common = (data or {}).get("common") or {}
             name = (common.get("name") or "").strip()
             app_type = (common.get("type") or "").strip().lower()
+
             if not name or app_type not in self.KEEP_TYPES:
                 continue
 
@@ -271,7 +300,7 @@ class InfoFetcher:
                 }
             )
 
-        return found, len(apps)
+        return found, len(apps), client
 
     def probe_pics_and_upsert(
         self,
@@ -281,7 +310,7 @@ class InfoFetcher:
         ids: list[int],
         *,
         phase: str = "pics",
-    ) -> tuple[int, set[int], int]:
+    ) -> tuple[int, set[int], int, SteamClient]:
         """Return changed-row count, Store candidates, and raw PICS app-record count."""
         changed_rows_total = 0
         pics_apps_found = 0
@@ -300,7 +329,7 @@ class InfoFetcher:
                 f"(progress {i}/{len(ids)})"
             )
 
-            entries, batch_pics_apps_found = self.probe_pics(client, chunk)
+            entries, batch_pics_apps_found, client = self.probe_pics(client, chunk)
             appids_new_or_release_state_changed |= self.filter_pics_new_or_release_state_changed(session, entries)
 
             changed_count = database.upsert_apps(session, entries)
@@ -318,7 +347,7 @@ class InfoFetcher:
 
             time.sleep(self.BATCH_PAUSE)
 
-        return changed_rows_total, appids_new_or_release_state_changed, pics_apps_found
+        return changed_rows_total, appids_new_or_release_state_changed, pics_apps_found, client
 
     async def fetch_store_release_date(
         self,
@@ -423,8 +452,9 @@ class InfoFetcher:
         vacuum_after: bool = False,
     ) -> dict:
         database = InfoDatabase(self.db_path)
-        client = SteamClient()
-        if not self.login_anonymous(client):
+        client = self.login_anonymous()
+
+        if client is None:
             database.close()
             raise RuntimeError("anonymous Steam login failed after retries")
 
@@ -459,7 +489,7 @@ class InfoFetcher:
                         # changelist only - schedule-due Store + PICS verify run after
                         probe_ids = list(dict.fromkeys(changed_ids))
                         if probe_ids:
-                            n, from_pics_filtered, _ = self.probe_pics_and_upsert(
+                            n, from_pics_filtered, _, client = self.probe_pics_and_upsert(
                                 session, database, client, probe_ids, phase="incremental"
                             )
                             upserted += n
@@ -498,7 +528,7 @@ class InfoFetcher:
 
                         ids = list(range(chunk_start, chunk_end + 1))
 
-                        count, from_pics_filtered, pics_apps_found = self.probe_pics_and_upsert(
+                        count, from_pics_filtered, pics_apps_found, client = self.probe_pics_and_upsert(
                             session, database, client, ids, phase="id-scan"
                         )
                         upserted += count
@@ -567,7 +597,9 @@ class InfoFetcher:
                 if verify_ids:
                     self._log(f"pics state verify: {len(verify_ids)} unreleased apps with due date / not coming soon")
 
-                    n, _, _ = self.probe_pics_and_upsert(session, database, client, verify_ids, phase="state-verify")
+                    n, _, _, client = self.probe_pics_and_upsert(
+                        session, database, client, verify_ids, phase="state-verify"
+                    )
                     upserted += n
 
                     session.commit()
@@ -587,7 +619,16 @@ class InfoFetcher:
             }
 
         finally:
-            client.logout()
+            try:
+                client.logout()
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                self._log(f"logout error: {exc}")
+
+            try:
+                client.disconnect()
+            except (Exception, GeventTimeout) as exc:  # noqa: BLE001
+                self._log(f"disconnect error: {exc}")
+
             database.close()
 
 

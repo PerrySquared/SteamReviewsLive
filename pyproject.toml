@@ -11,5 +11,5 @@ dependencies = [
     "protobuf>=3.20,<4",
     "python-dotenv>=1.2.3",
     "sqlalchemy>=2.0.52",
-    "steam[client]>=1.4.4",
+    "steam-rv[client]==1.5.3",
 ]
